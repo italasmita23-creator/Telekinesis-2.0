@@ -27,6 +27,8 @@ local ModeTab = Window:CreateTab("Orbit & Trail", 4483362458)
 local telekinesisEnabled = false
 local currentMode = "Manual Clicking" -- "Manual Clicking" | "Orbit Mode" | "Trail Mode" | "Builder Mode"
 local captureRadius = 70
+local autoClaimEnabled = false
+local isClaiming = false
 
 -- Manual Mode State
 local selectedPart = nil
@@ -54,20 +56,20 @@ local DOUBLE_TAP_DIST = 55
 -- Orbit & Trail State
 local orbitDistance = 8
 local trailSpacing = 4.5
-local managedParts = {} -- [BasePart] = { att = Attachment, align = AlignPosition, origCollide = boolean }
+local managedParts = {}
 local trailOrder = {}
 local trailHistory = {}
 local lastScanTime = 0
 
 -- Builder Mode State
-local buildParts = {} -- array of { part, highlight, att, alignPos, alignOri, targetPos, targetRot, origCollide, relCFrame }
-local buildLookup = {} -- [BasePart] = entry
+local buildParts = {}
+local buildLookup = {}
 local focusedBuildEntry = nil
 local buildDragDistance = 15
 local isStructureSubmitted = false
 local structureAnchorCFrame = CFrame.new()
 local structureDragDistance = 15
-local builderFollowMode = "OFF" -- "OFF" | "Behind" | "Orbit"
+local builderFollowMode = "OFF"
 local builderNoclip = false
 
 -- Helpers
@@ -120,6 +122,48 @@ local function boostSimulationRadius()
 	elseif typeof(sethiddenproperty) == "function" then
 		pcall(sethiddenproperty, LocalPlayer, "SimulationRadius", math.max(captureRadius + 50, 1000))
 	end
+end
+
+-- Workaround: briefly move HumanoidRootPart near a distant part to claim network ownership, then return
+local function claimOwnership(part)
+	if isClaiming or not part or not part.Parent or part.Anchored then
+		return
+	end
+	if checkNetworkOwnership(part) then
+		return
+	end
+
+	local char = LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not hrp then
+		return
+	end
+
+	isClaiming = true
+	task.spawn(function()
+		local savedCF = hrp.CFrame
+		local deadline = os.clock() + 0.55
+
+		boostSimulationRadius()
+
+		-- Move next to the target part so the server grants network ownership
+		while os.clock() < deadline and part and part.Parent and not part.Anchored do
+			hrp.CFrame = CFrame.new(part.Position + Vector3.new(0, 3, 4))
+			hrp.AssemblyLinearVelocity = Vector3.zero
+			part.AssemblyLinearVelocity = Vector3.new(0, 0.2, 0)
+			if checkNetworkOwnership(part) then
+				break
+			end
+			RunService.Heartbeat:Wait()
+		end
+
+		-- Return to original position
+		if hrp and hrp.Parent then
+			hrp.CFrame = savedCF
+			hrp.AssemblyLinearVelocity = Vector3.zero
+		end
+		isClaiming = false
+	end)
 end
 
 -- Cleanup Functions
@@ -210,7 +254,6 @@ local hudClosedState = {
 	["Builder Mode"] = false
 }
 
--- Floating Reopen Pill (appears when user closes the active mode's HUD)
 local ReopenPill = Instance.new("TextButton")
 ReopenPill.Name = "ReopenHUDButton"
 ReopenPill.Size = UDim2.new(0, 125, 0, 34)
@@ -275,7 +318,6 @@ local function createFloatingWindow(name, titleText, accentColor, defaultSize, m
 	stroke.Thickness = 1.5
 	stroke.Parent = frame
 
-	-- Header Bar (Draggable)
 	local header = Instance.new("Frame")
 	header.Name = "Header"
 	header.Size = UDim2.new(1, 0, 0, 32)
@@ -321,7 +363,6 @@ local function createFloatingWindow(name, titleText, accentColor, defaultSize, m
 	closeCorner.CornerRadius = UDim.new(0, 6)
 	closeCorner.Parent = closeBtn
 
-	-- Scrollable Content Body
 	local body = Instance.new("ScrollingFrame")
 	body.Name = "Body"
 	body.Size = UDim2.new(1, -12, 1, -50)
@@ -346,7 +387,6 @@ local function createFloatingWindow(name, titleText, accentColor, defaultSize, m
 	bodyPad.PaddingBottom = UDim.new(0, 8)
 	bodyPad.Parent = body
 
-	-- Resize Grip (Bottom-Right)
 	local resizeGrip = Instance.new("TextButton")
 	resizeGrip.Name = "ResizeGrip"
 	resizeGrip.Size = UDim2.new(0, 18, 0, 18)
@@ -361,7 +401,6 @@ local function createFloatingWindow(name, titleText, accentColor, defaultSize, m
 	gripCorner.CornerRadius = UDim.new(0, 4)
 	gripCorner.Parent = resizeGrip
 
-	-- Dragging Logic (Header)
 	local dragInput, dragStartPos, frameStartPos
 	header.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
@@ -371,7 +410,6 @@ local function createFloatingWindow(name, titleText, accentColor, defaultSize, m
 		end
 	end)
 
-	-- Resizing Logic (Grip)
 	local resizeInput, resizeStartPos, frameStartSize
 	resizeGrip.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
@@ -381,7 +419,7 @@ local function createFloatingWindow(name, titleText, accentColor, defaultSize, m
 		end
 	end)
 
-	UserInputService.InputChanged:Connect(function(input)
+	local function handleWindowMove(input)
 		if input == dragInput then
 			local delta = input.Position - dragStartPos
 			frame.Position = UDim2.new(
@@ -396,31 +434,16 @@ local function createFloatingWindow(name, titleText, accentColor, defaultSize, m
 			local newH = math.clamp(frameStartSize.Y.Offset + delta.Y, minSize.Y, maxSize.Y)
 			frame.Size = UDim2.new(0, newW, 0, newH)
 		end
-	end)
+	end
 
-	UserInputService.TouchMoved:Connect(function(input)
-		if input == dragInput then
-			local delta = input.Position - dragStartPos
-			frame.Position = UDim2.new(
-				frameStartPos.X.Scale,
-				frameStartPos.X.Offset + delta.X,
-				frameStartPos.Y.Scale,
-				frameStartPos.Y.Offset + delta.Y
-			)
-		elseif input == resizeInput then
-			local delta = input.Position - resizeStartPos
-			local newW = math.clamp(frameStartSize.X.Offset + delta.X, minSize.X, maxSize.X)
-			local newH = math.clamp(frameStartSize.Y.Offset + delta.Y, minSize.Y, maxSize.Y)
-			frame.Size = UDim2.new(0, newW, 0, newH)
-		end
-	end)
+	UserInputService.InputChanged:Connect(handleWindowMove)
+	UserInputService.TouchMoved:Connect(handleWindowMove)
 
 	UserInputService.InputEnded:Connect(function(input)
 		if input == dragInput then dragInput = nil end
 		if input == resizeInput then resizeInput = nil end
 	end)
 
-	-- Close Button
 	closeBtn.MouseButton1Click:Connect(function()
 		hudClosedState[modeKey] = true
 		frame.Visible = false
@@ -448,14 +471,14 @@ local function makeRow(parent, columns, height)
 	return row
 end
 
--- 1. Build Manual Mode HUD
+-- 1. Manual Mode HUD
 local ManualHUD, ManualBody = createFloatingWindow(
 	"ManualHUD",
 	"Manual Controls",
 	Color3.fromRGB(0, 170, 255),
-	UDim2.new(0, 195, 0, 195),
+	UDim2.new(0, 195, 0, 225),
 	Vector2.new(165, 135),
-	Vector2.new(320, 320),
+	Vector2.new(320, 340),
 	"Manual Clicking"
 )
 
@@ -473,6 +496,8 @@ local btnRotXm = makeStyledButton(manualRotMinusRow, "X-")
 local btnRotYm = makeStyledButton(manualRotMinusRow, "Y-")
 local btnRotZm = makeStyledButton(manualRotMinusRow, "Z-")
 
+local btnClaimManual = makeStyledButton(ManualBody, "Claim Ownership", Color3.fromRGB(185, 105, 30), 28)
+
 local manualStatus = Instance.new("TextLabel")
 manualStatus.Size = UDim2.new(1, 0, 0, 24)
 manualStatus.BackgroundTransparency = 1
@@ -483,7 +508,7 @@ manualStatus.TextSize = 11
 manualStatus.TextWrapped = true
 manualStatus.Parent = ManualBody
 
--- 2. Build Orbit Mode HUD
+-- 2. Orbit Mode HUD
 local OrbitHUD, OrbitBody = createFloatingWindow(
 	"OrbitHUD",
 	"Orbit Settings",
@@ -519,12 +544,12 @@ orbitHint.Font = Enum.Font.Gotham
 orbitHint.TextSize = 11
 orbitHint.Parent = OrbitBody
 
--- 3. Build Builder Mode HUD
+-- 3. Builder Mode HUD
 local BuilderHUD, BuilderBody = createFloatingWindow(
 	"BuilderHUD",
 	"Structure Builder",
 	Color3.fromRGB(165, 105, 255),
-	UDim2.new(0, 210, 0, 260),
+	UDim2.new(0, 210, 0, 265),
 	Vector2.new(180, 155),
 	Vector2.new(340, 400),
 	"Builder Mode"
@@ -587,6 +612,12 @@ btnPushOut.MouseButton1Click:Connect(function()
 	end
 end)
 
+btnClaimManual.MouseButton1Click:Connect(function()
+	if selectedPart then
+		claimOwnership(selectedPart)
+	end
+end)
+
 local function applyManualRotation(dx, dy, dz)
 	if not selectedPart or not currentAlignOri then
 		return
@@ -636,7 +667,6 @@ btnSubmitStructure.MouseButton1Click:Connect(function()
 	end
 
 	if not isStructureSubmitted then
-		-- Attach all parts relative to the first part's current CFrame
 		structureAnchorCFrame = buildParts[1].part.CFrame
 		structureDragDistance = (structureAnchorCFrame.Position - Camera.CFrame.Position).Magnitude
 		for _, entry in ipairs(buildParts) do
@@ -647,7 +677,6 @@ btnSubmitStructure.MouseButton1Click:Connect(function()
 		end
 		isStructureSubmitted = true
 	else
-		-- Return to individual block editing
 		isStructureSubmitted = false
 		builderFollowMode = "OFF"
 		for _, entry in ipairs(buildParts) do
@@ -738,6 +767,10 @@ local function selectManualPart(hitPart, hitPosition)
 	dragDistance = (hitPosition - Camera.CFrame.Position).Magnitude
 	targetRotation = hitPart.CFrame.Rotation
 
+	if autoClaimEnabled and not checkNetworkOwnership(hitPart) then
+		claimOwnership(hitPart)
+	end
+
 	currentHighlight = Instance.new("Highlight")
 	currentHighlight.Adornee = hitPart
 	currentHighlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
@@ -775,6 +808,10 @@ end
 local function addBuildPart(hitPart, hitPosition)
 	if buildLookup[hitPart] then
 		return
+	end
+
+	if autoClaimEnabled and not checkNetworkOwnership(hitPart) then
+		claimOwnership(hitPart)
 	end
 
 	local origCollide = hitPart.CanCollide
@@ -861,6 +898,15 @@ MainTab:CreateDropdown({
 			updateBuilderButtons()
 			updateHUDVisibility()
 		end
+	end
+})
+
+MainTab:CreateToggle({
+	Name = "Auto Claim Ownership (TP Grab)",
+	CurrentValue = false,
+	Flag = "AutoClaimToggle",
+	Callback = function(Value)
+		autoClaimEnabled = Value
 	end
 })
 
@@ -1009,11 +1055,9 @@ UserInputService.InputBegan:Connect(function(input, gameProcessed)
 			local result = raycastWorld(pos2D)
 			if result and result.Instance then
 				if buildLookup[result.Instance] then
-					-- Double-tap on a selected build block deselects it one by one
 					removeBuildPart(result.Instance)
 					updateBuilderButtons()
 				elseif not isStructureSubmitted and isValidUnanchoredPart(result.Instance) then
-					-- Double-tap on a new unanchored block adds it to the build
 					addBuildPart(result.Instance, result.Position)
 					updateBuilderButtons()
 				end
@@ -1136,7 +1180,7 @@ RunService.Heartbeat:Connect(function()
 		if currentHighlight then
 			currentHighlight.FillColor = owned and Color3.fromRGB(0, 170, 255) or Color3.fromRGB(255, 140, 0)
 		end
-		manualStatus.Text = owned and ("Dist: " .. string.format("%.1f", dragDistance)) or "Walk closer for ownership"
+		manualStatus.Text = owned and ("Dist: " .. string.format("%.1f", dragDistance)) or "Tap Claim Ownership"
 
 		if lastScreenPos then
 			local ray = Camera:ScreenPointToRay(lastScreenPos.X, lastScreenPos.Y)
@@ -1221,7 +1265,6 @@ RunService.Heartbeat:Connect(function()
 		end
 
 	elseif currentMode == "Builder Mode" then
-		-- Prune any destroyed/anchored parts
 		for i = #buildParts, 1, -1 do
 			local entry = buildParts[i]
 			if not entry.part or not entry.part.Parent or entry.part.Anchored then
@@ -1240,13 +1283,11 @@ RunService.Heartbeat:Connect(function()
 		end
 
 		if not isStructureSubmitted then
-			-- Update focused block from finger drag
 			if focusedBuildEntry and lastScreenPos then
 				local ray = Camera:ScreenPointToRay(lastScreenPos.X, lastScreenPos.Y)
 				focusedBuildEntry.targetPos = ray.Origin + (ray.Direction * buildDragDistance)
 			end
 
-			-- Hold each block in place
 			for _, entry in ipairs(buildParts) do
 				entry.alignPos.Position = entry.targetPos
 				entry.alignOri.CFrame = entry.targetRot
@@ -1255,7 +1296,6 @@ RunService.Heartbeat:Connect(function()
 				end
 			end
 		else
-			-- Structure is submitted: move all parts together as one attached assembly
 			local char = LocalPlayer.Character
 			local hrp = char and char:FindFirstChild("HumanoidRootPart")
 
