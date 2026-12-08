@@ -28,6 +28,7 @@ local telekinesisEnabled = false
 local currentMode = "Manual Clicking" -- "Manual Clicking" | "Orbit Mode" | "Trail Mode" | "Builder Mode"
 local captureRadius = 70
 local autoClaimEnabled = false
+local autoReclaimOnHit = true
 local isClaiming = false
 
 -- Finite high solver limits (prevents PGS NaN/drop on hard collisions while keeping real collisions)
@@ -37,11 +38,14 @@ local MAX_SPEED = 500
 
 -- Manual Mode State
 local selectedPart = nil
+local selectedWasOwned = false
 local dragDistance = 0
 local activeDragInput = nil
 local lastScreenPos = nil
 local manualTargetPos = Vector3.zero
 local targetRotation = CFrame.new()
+local manualFlingEnabled = false
+local flingSpinSpeed = 120
 
 local pullIncrement = 3
 local rotIncrementX = 15
@@ -52,6 +56,7 @@ local currentHighlight = nil
 local currentAttachment = nil
 local currentAlignPos = nil
 local currentAlignOri = nil
+local currentFlingSpin = nil
 
 -- Double-tap settings
 local lastTapTime = 0
@@ -61,9 +66,11 @@ local DOUBLE_TAP_DIST = 55
 
 -- Orbit & Trail State
 local orbitDistance = 8
+local orbitSpeed = 2
+local orbitAngle = 0
 local trailSpacing = 4.5
 local followNoclip = false
-local managedParts = {}
+local managedParts = {} -- [BasePart] = { att, align, origCollide, wasOwned }
 local trailOrder = {}
 local trailHistory = {}
 local lastScanTime = 0
@@ -148,7 +155,7 @@ local function claimOwnership(part)
 	isClaiming = true
 	task.spawn(function()
 		local savedCF = hrp.CFrame
-		local deadline = os.clock() + 0.55
+		local deadline = os.clock() + 0.5
 
 		boostSimulationRadius()
 
@@ -200,6 +207,19 @@ local function ensureManualConstraints(part)
 		currentAlignOri.CFrame = targetRotation
 		currentAlignOri.Parent = part
 	end
+
+	if not currentFlingSpin or not currentFlingSpin.Parent then
+		currentFlingSpin = Instance.new("AngularVelocity")
+		currentFlingSpin.Attachment0 = currentAttachment
+		currentFlingSpin.MaxTorque = MAX_TORQUE
+		currentFlingSpin.AngularVelocity = Vector3.new(flingSpinSpeed, flingSpinSpeed, flingSpinSpeed)
+		currentFlingSpin.Enabled = manualFlingEnabled
+		currentFlingSpin.Parent = part
+	end
+
+	currentAlignOri.Enabled = not manualFlingEnabled
+	currentFlingSpin.Enabled = manualFlingEnabled
+	currentFlingSpin.AngularVelocity = Vector3.new(flingSpinSpeed, flingSpinSpeed, flingSpinSpeed)
 end
 
 -- Cleanup Functions
@@ -207,8 +227,10 @@ local function clearManualSelection()
 	if currentHighlight then currentHighlight:Destroy() currentHighlight = nil end
 	if currentAlignPos then currentAlignPos:Destroy() currentAlignPos = nil end
 	if currentAlignOri then currentAlignOri:Destroy() currentAlignOri = nil end
+	if currentFlingSpin then currentFlingSpin:Destroy() currentFlingSpin = nil end
 	if currentAttachment then currentAttachment:Destroy() currentAttachment = nil end
 	selectedPart = nil
+	selectedWasOwned = false
 	activeDragInput = nil
 	lastScreenPos = nil
 end
@@ -216,7 +238,6 @@ end
 local function clearManagedParts()
 	for part, data in pairs(managedParts) do
 		if data.align then data.align:Destroy() end
-		if data.ori then data.ori:Destroy() end
 		if data.att then data.att:Destroy() end
 		if part and part.Parent then part.CanCollide = data.origCollide end
 	end
@@ -288,6 +309,7 @@ ScreenGui.Parent = getGuiParent()
 local hudClosedState = {
 	["Manual Clicking"] = false,
 	["Orbit Mode"] = false,
+	["Trail Mode"] = false,
 	["Builder Mode"] = false
 }
 
@@ -333,6 +355,24 @@ local function makeStyledButton(parent, text, bgColor, height)
 	stroke.Parent = btn
 
 	return btn
+end
+
+local function makeStyledBox(parent, defaultText, height)
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(1, 0, 0, height or 30)
+	box.BackgroundColor3 = Color3.fromRGB(30, 34, 44)
+	box.TextColor3 = Color3.fromRGB(255, 255, 255)
+	box.Font = Enum.Font.GothamBold
+	box.TextSize = 13
+	box.Text = defaultText
+	box.ClearTextOnFocus = false
+	box.Parent = parent
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 6)
+	corner.Parent = box
+
+	return box
 end
 
 local function createFloatingWindow(name, titleText, accentColor, defaultSize, minSize, maxSize, modeKey)
@@ -513,9 +553,9 @@ local ManualHUD, ManualBody = createFloatingWindow(
 	"ManualHUD",
 	"Manual Controls",
 	Color3.fromRGB(0, 170, 255),
-	UDim2.new(0, 195, 0, 225),
-	Vector2.new(165, 135),
-	Vector2.new(320, 340),
+	UDim2.new(0, 200, 0, 260),
+	Vector2.new(165, 140),
+	Vector2.new(320, 360),
 	"Manual Clicking"
 )
 
@@ -533,6 +573,7 @@ local btnRotXm = makeStyledButton(manualRotMinusRow, "X-")
 local btnRotYm = makeStyledButton(manualRotMinusRow, "Y-")
 local btnRotZm = makeStyledButton(manualRotMinusRow, "Z-")
 
+local btnFlingSpin = makeStyledButton(ManualBody, "Fling Spin: OFF", Color3.fromRGB(55, 58, 72), 28)
 local btnClaimManual = makeStyledButton(ManualBody, "Claim Ownership", Color3.fromRGB(185, 105, 30), 28)
 
 local manualStatus = Instance.new("TextLabel")
@@ -550,40 +591,70 @@ local OrbitHUD, OrbitBody = createFloatingWindow(
 	"OrbitHUD",
 	"Orbit Settings",
 	Color3.fromRGB(0, 210, 140),
-	UDim2.new(0, 200, 0, 150),
-	Vector2.new(165, 110),
-	Vector2.new(300, 220),
+	UDim2.new(0, 210, 0, 215),
+	Vector2.new(175, 130),
+	Vector2.new(320, 300),
 	"Orbit Mode"
 )
 
-local orbitRow = makeRow(OrbitBody, 3, 32)
+local orbitDistHint = Instance.new("TextLabel")
+orbitDistHint.Size = UDim2.new(1, 0, 0, 18)
+orbitDistHint.BackgroundTransparency = 1
+orbitDistHint.Text = "Orbit Distance (studs)"
+orbitDistHint.TextColor3 = Color3.fromRGB(170, 180, 195)
+orbitDistHint.Font = Enum.Font.Gotham
+orbitDistHint.TextSize = 11
+orbitDistHint.Parent = OrbitBody
+
+local orbitRow = makeRow(OrbitBody, 3, 30)
 local btnOrbitMinus = makeStyledButton(orbitRow, "- 2", Color3.fromRGB(45, 52, 66))
-local orbitDistBox = Instance.new("TextBox")
-orbitDistBox.Size = UDim2.new(1, 0, 0, 32)
-orbitDistBox.BackgroundColor3 = Color3.fromRGB(30, 34, 44)
-orbitDistBox.TextColor3 = Color3.fromRGB(255, 255, 255)
-orbitDistBox.Font = Enum.Font.GothamBold
-orbitDistBox.TextSize = 13
-orbitDistBox.Text = tostring(orbitDistance)
-orbitDistBox.ClearTextOnFocus = false
-orbitDistBox.Parent = orbitRow
-local obCorner = Instance.new("UICorner")
-obCorner.CornerRadius = UDim.new(0, 6)
-obCorner.Parent = orbitDistBox
+local orbitDistBox = makeStyledBox(orbitRow, tostring(orbitDistance), 30)
 local btnOrbitPlus = makeStyledButton(orbitRow, "+ 2", Color3.fromRGB(45, 52, 66))
+
+local orbitSpeedHint = Instance.new("TextLabel")
+orbitSpeedHint.Size = UDim2.new(1, 0, 0, 18)
+orbitSpeedHint.BackgroundTransparency = 1
+orbitSpeedHint.Text = "Orbit Speed"
+orbitSpeedHint.TextColor3 = Color3.fromRGB(170, 180, 195)
+orbitSpeedHint.Font = Enum.Font.Gotham
+orbitSpeedHint.TextSize = 11
+orbitSpeedHint.Parent = OrbitBody
+
+local orbitSpeedRow = makeRow(OrbitBody, 3, 30)
+local btnSpeedMinus = makeStyledButton(orbitSpeedRow, "- 0.5", Color3.fromRGB(45, 52, 66))
+local orbitSpeedBox = makeStyledBox(orbitSpeedRow, tostring(orbitSpeed), 30)
+local btnSpeedPlus = makeStyledButton(orbitSpeedRow, "+ 0.5", Color3.fromRGB(45, 52, 66))
 
 local btnOrbitStop = makeStyledButton(OrbitBody, "Stop / Release All", Color3.fromRGB(155, 55, 65), 28)
 
-local orbitHint = Instance.new("TextLabel")
-orbitHint.Size = UDim2.new(1, 0, 0, 20)
-orbitHint.BackgroundTransparency = 1
-orbitHint.Text = "Orbit Distance (studs)"
-orbitHint.TextColor3 = Color3.fromRGB(170, 180, 195)
-orbitHint.Font = Enum.Font.Gotham
-orbitHint.TextSize = 11
-orbitHint.Parent = OrbitBody
+-- 3. Trail Mode HUD
+local TrailHUD, TrailBody = createFloatingWindow(
+	"TrailHUD",
+	"Trail Settings",
+	Color3.fromRGB(255, 175, 65),
+	UDim2.new(0, 205, 0, 145),
+	Vector2.new(170, 110),
+	Vector2.new(300, 220),
+	"Trail Mode"
+)
 
--- 3. Builder Mode HUD
+local trailHint = Instance.new("TextLabel")
+trailHint.Size = UDim2.new(1, 0, 0, 18)
+trailHint.BackgroundTransparency = 1
+trailHint.Text = "Gap Between Objects (studs)"
+trailHint.TextColor3 = Color3.fromRGB(170, 180, 195)
+trailHint.Font = Enum.Font.Gotham
+trailHint.TextSize = 11
+trailHint.Parent = TrailBody
+
+local trailRow = makeRow(TrailBody, 3, 30)
+local btnTrailMinus = makeStyledButton(trailRow, "- 1", Color3.fromRGB(45, 52, 66))
+local trailGapBox = makeStyledBox(trailRow, tostring(trailSpacing), 30)
+local btnTrailPlus = makeStyledButton(trailRow, "+ 1", Color3.fromRGB(45, 52, 66))
+
+local btnTrailStop = makeStyledButton(TrailBody, "Stop / Release All", Color3.fromRGB(155, 55, 65), 28)
+
+-- 4. Builder Mode HUD
 local BuilderHUD, BuilderBody = createFloatingWindow(
 	"BuilderHUD",
 	"Structure Builder",
@@ -625,6 +696,7 @@ local btnBuildZm = makeStyledButton(builderRotMinusRow, "Z-")
 local function updateHUDVisibility()
 	ManualHUD.Visible = telekinesisEnabled and (currentMode == "Manual Clicking") and not hudClosedState["Manual Clicking"]
 	OrbitHUD.Visible = telekinesisEnabled and (currentMode == "Orbit Mode") and not hudClosedState["Orbit Mode"]
+	TrailHUD.Visible = telekinesisEnabled and (currentMode == "Trail Mode") and not hudClosedState["Trail Mode"]
 	BuilderHUD.Visible = telekinesisEnabled and (currentMode == "Builder Mode") and not hudClosedState["Builder Mode"]
 
 	local hasHUDForMode = (hudClosedState[currentMode] ~= nil)
@@ -656,6 +728,15 @@ btnPushOut.MouseButton1Click:Connect(function()
 		if dir.Magnitude > 0.01 then
 			manualTargetPos = Camera.CFrame.Position + (dir.Unit * dragDistance)
 		end
+	end
+end)
+
+btnFlingSpin.MouseButton1Click:Connect(function()
+	manualFlingEnabled = not manualFlingEnabled
+	btnFlingSpin.Text = manualFlingEnabled and "Fling Spin: ON" or "Fling Spin: OFF"
+	btnFlingSpin.BackgroundColor3 = manualFlingEnabled and Color3.fromRGB(190, 60, 75) or Color3.fromRGB(55, 58, 72)
+	if selectedPart then
+		ensureManualConstraints(selectedPart)
 	end
 end)
 
@@ -699,7 +780,48 @@ orbitDistBox.FocusLost:Connect(function()
 	orbitDistBox.Text = tostring(orbitDistance)
 end)
 
+btnSpeedMinus.MouseButton1Click:Connect(function()
+	orbitSpeed = math.max(0.2, orbitSpeed - 0.5)
+	orbitSpeedBox.Text = tostring(orbitSpeed)
+end)
+
+btnSpeedPlus.MouseButton1Click:Connect(function()
+	orbitSpeed = math.min(30, orbitSpeed + 0.5)
+	orbitSpeedBox.Text = tostring(orbitSpeed)
+end)
+
+orbitSpeedBox.FocusLost:Connect(function()
+	local num = tonumber(orbitSpeedBox.Text)
+	if num then
+		orbitSpeed = math.clamp(num, 0.1, 30)
+	end
+	orbitSpeedBox.Text = tostring(orbitSpeed)
+end)
+
 btnOrbitStop.MouseButton1Click:Connect(function()
+	clearManagedParts()
+end)
+
+-- Trail HUD Button Events
+btnTrailMinus.MouseButton1Click:Connect(function()
+	trailSpacing = math.max(1, trailSpacing - 1)
+	trailGapBox.Text = tostring(trailSpacing)
+end)
+
+btnTrailPlus.MouseButton1Click:Connect(function()
+	trailSpacing = math.min(30, trailSpacing + 1)
+	trailGapBox.Text = tostring(trailSpacing)
+end)
+
+trailGapBox.FocusLost:Connect(function()
+	local num = tonumber(trailGapBox.Text)
+	if num then
+		trailSpacing = math.clamp(num, 1, 30)
+	end
+	trailGapBox.Text = tostring(trailSpacing)
+end)
+
+btnTrailStop.MouseButton1Click:Connect(function()
 	clearManagedParts()
 end)
 
@@ -815,11 +937,12 @@ local function selectManualPart(hitPart, hitPosition)
 	clearManualSelection()
 
 	selectedPart = hitPart
+	selectedWasOwned = checkNetworkOwnership(hitPart)
 	dragDistance = (hitPosition - Camera.CFrame.Position).Magnitude
 	manualTargetPos = hitPart.Position
 	targetRotation = hitPart.CFrame.Rotation
 
-	if autoClaimEnabled and not checkNetworkOwnership(hitPart) then
+	if autoClaimEnabled and not selectedWasOwned then
 		claimOwnership(hitPart)
 	end
 
@@ -841,7 +964,8 @@ local function addBuildPart(hitPart, hitPosition)
 		return
 	end
 
-	if autoClaimEnabled and not checkNetworkOwnership(hitPart) then
+	local owned = checkNetworkOwnership(hitPart)
+	if autoClaimEnabled and not owned then
 		claimOwnership(hitPart)
 	end
 
@@ -892,6 +1016,7 @@ local function addBuildPart(hitPart, hitPosition)
 		targetPos = hitPart.Position,
 		targetRot = hitPart.CFrame.Rotation,
 		origCollide = origCollide,
+		wasOwned = owned,
 		relCFrame = CFrame.new()
 	}
 
@@ -943,6 +1068,15 @@ MainTab:CreateToggle({
 	end
 })
 
+MainTab:CreateToggle({
+	Name = "Auto Reclaim on Hit (Anti-Steal)",
+	CurrentValue = true,
+	Flag = "AutoReclaimToggle",
+	Callback = function(Value)
+		autoReclaimOnHit = Value
+	end
+})
+
 MainTab:CreateInput({
 	Name = "Capture Radius (Studs)",
 	PlaceholderText = "70",
@@ -983,6 +1117,18 @@ ManualTab:CreateInput({
 		local num = tonumber(Text)
 		if num and num > 0 then
 			pullIncrement = num
+		end
+	end
+})
+
+ManualTab:CreateInput({
+	Name = "Fling Spin Speed",
+	PlaceholderText = "120",
+	RemoveTextAfterFocusLost = false,
+	Callback = function(Text)
+		local num = tonumber(Text)
+		if num and num >= 10 then
+			flingSpinSpeed = math.clamp(num, 10, 1000)
 		end
 	end
 })
@@ -1046,13 +1192,27 @@ ModeTab:CreateInput({
 })
 
 ModeTab:CreateInput({
-	Name = "Trail Spacing (Studs)",
+	Name = "Orbit Speed",
+	PlaceholderText = "2",
+	RemoveTextAfterFocusLost = false,
+	Callback = function(Text)
+		local num = tonumber(Text)
+		if num then
+			orbitSpeed = math.clamp(num, 0.1, 30)
+			orbitSpeedBox.Text = tostring(orbitSpeed)
+		end
+	end
+})
+
+ModeTab:CreateInput({
+	Name = "Trail Gap (Studs)",
 	PlaceholderText = "4.5",
 	RemoveTextAfterFocusLost = false,
 	Callback = function(Text)
 		local num = tonumber(Text)
 		if num and num >= 1 then
 			trailSpacing = math.clamp(num, 1, 30)
+			trailGapBox.Text = tostring(trailSpacing)
 		end
 	end
 })
@@ -1199,7 +1359,8 @@ local function scanAndCaptureParts(char, hrp)
 			local data = {
 				att = nil,
 				align = nil,
-				origCollide = origCollide
+				origCollide = origCollide,
+				wasOwned = checkNetworkOwnership(part)
 			}
 			ensureManagedConstraints(part, data)
 
@@ -1223,6 +1384,12 @@ local function pruneManagedParts()
 			table.remove(trailOrder, i)
 		else
 			ensureManagedConstraints(part, data)
+			local owned = checkNetworkOwnership(part)
+			if owned then
+				data.wasOwned = true
+			elseif (autoClaimEnabled or (autoReclaimOnHit and data.wasOwned)) and not isClaiming then
+				claimOwnership(part)
+			end
 			if followNoclip then
 				part.CanCollide = false
 			end
@@ -1234,7 +1401,7 @@ local function pruneManagedParts()
 end
 
 -- Main Physics Loop
-RunService.Heartbeat:Connect(function()
+RunService.Heartbeat:Connect(function(dt)
 	if not telekinesisEnabled then
 		return
 	end
@@ -1252,13 +1419,16 @@ RunService.Heartbeat:Connect(function()
 		ensureManualConstraints(selectedPart)
 
 		local owned = checkNetworkOwnership(selectedPart)
-		if not owned and autoClaimEnabled then
+		if owned then
+			selectedWasOwned = true
+		elseif (autoClaimEnabled or (autoReclaimOnHit and selectedWasOwned)) and not isClaiming then
 			claimOwnership(selectedPart)
 		end
+
 		if currentHighlight then
 			currentHighlight.FillColor = owned and Color3.fromRGB(0, 170, 255) or Color3.fromRGB(255, 140, 0)
 		end
-		manualStatus.Text = owned and ("Dist: " .. string.format("%.1f", dragDistance)) or "Tap Claim Ownership"
+		manualStatus.Text = owned and ("Dist: " .. string.format("%.1f", dragDistance)) or "Reclaiming ownership..."
 
 		if lastScreenPos then
 			local ray = Camera:ScreenPointToRay(lastScreenPos.X, lastScreenPos.Y)
@@ -1287,13 +1457,14 @@ RunService.Heartbeat:Connect(function()
 		pruneManagedParts()
 
 		if currentMode == "Orbit Mode" then
+			orbitAngle = (orbitAngle + dt * orbitSpeed) % (math.pi * 2)
 			local count = #trailOrder
 			if count > 0 then
 				local center = hrp.Position + Vector3.new(0, 2, 0)
 				for i, part in ipairs(trailOrder) do
 					local data = managedParts[part]
 					if data and data.align then
-						local angle = (now * 2) + ((i / count) * math.pi * 2)
+						local angle = orbitAngle + ((i / count) * math.pi * 2)
 						local offset = Vector3.new(
 							math.cos(angle) * orbitDistance,
 							math.sin(now * 3 + i) * 1.2,
@@ -1348,6 +1519,13 @@ RunService.Heartbeat:Connect(function()
 			local entry = buildParts[i]
 			if not entry.part or not entry.part.Parent or entry.part.Anchored then
 				removeBuildPart(entry.part)
+			else
+				local owned = checkNetworkOwnership(entry.part)
+				if owned then
+					entry.wasOwned = true
+				elseif (autoClaimEnabled or (autoReclaimOnHit and entry.wasOwned)) and not isClaiming then
+					claimOwnership(entry.part)
+				end
 			end
 		end
 
@@ -1382,8 +1560,8 @@ RunService.Heartbeat:Connect(function()
 				local targetPos = hrp.Position - (hrp.CFrame.LookVector * 8) + Vector3.new(0, 2, 0)
 				structureAnchorCFrame = CFrame.new(targetPos) * structureAnchorCFrame.Rotation
 			elseif builderFollowMode == "Orbit" and hrp then
-				local angle = os.clock() * 1.8
-				local offset = Vector3.new(math.cos(angle) * orbitDistance, 2, math.sin(angle) * orbitDistance)
+				orbitAngle = (orbitAngle + dt * orbitSpeed) % (math.pi * 2)
+				local offset = Vector3.new(math.cos(orbitAngle) * orbitDistance, 2, math.sin(orbitAngle) * orbitDistance)
 				structureAnchorCFrame = CFrame.new(hrp.Position + offset) * structureAnchorCFrame.Rotation
 			elseif lastScreenPos then
 				local ray = Camera:ScreenPointToRay(lastScreenPos.X, lastScreenPos.Y)
