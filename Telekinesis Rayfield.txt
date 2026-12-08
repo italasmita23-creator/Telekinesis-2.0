@@ -30,11 +30,17 @@ local captureRadius = 70
 local autoClaimEnabled = false
 local isClaiming = false
 
+-- Finite high solver limits (prevents PGS NaN/drop on hard collisions while keeping real collisions)
+local MAX_FORCE = 1e8
+local MAX_TORQUE = 1e8
+local MAX_SPEED = 500
+
 -- Manual Mode State
 local selectedPart = nil
 local dragDistance = 0
 local activeDragInput = nil
 local lastScreenPos = nil
+local manualTargetPos = Vector3.zero
 local targetRotation = CFrame.new()
 
 local pullIncrement = 3
@@ -56,6 +62,7 @@ local DOUBLE_TAP_DIST = 55
 -- Orbit & Trail State
 local orbitDistance = 8
 local trailSpacing = 4.5
+local followNoclip = false
 local managedParts = {}
 local trailOrder = {}
 local trailHistory = {}
@@ -124,7 +131,6 @@ local function boostSimulationRadius()
 	end
 end
 
--- Workaround: briefly move HumanoidRootPart near a distant part to claim network ownership, then return
 local function claimOwnership(part)
 	if isClaiming or not part or not part.Parent or part.Anchored then
 		return
@@ -146,7 +152,6 @@ local function claimOwnership(part)
 
 		boostSimulationRadius()
 
-		-- Move next to the target part so the server grants network ownership
 		while os.clock() < deadline and part and part.Parent and not part.Anchored do
 			hrp.CFrame = CFrame.new(part.Position + Vector3.new(0, 3, 4))
 			hrp.AssemblyLinearVelocity = Vector3.zero
@@ -157,13 +162,44 @@ local function claimOwnership(part)
 			RunService.Heartbeat:Wait()
 		end
 
-		-- Return to original position
 		if hrp and hrp.Parent then
 			hrp.CFrame = savedCF
 			hrp.AssemblyLinearVelocity = Vector3.zero
 		end
 		isClaiming = false
 	end)
+end
+
+local function ensureManualConstraints(part)
+	if not currentAttachment or not currentAttachment.Parent then
+		currentAttachment = Instance.new("Attachment")
+		currentAttachment.Parent = part
+	end
+
+	if not currentAlignPos or not currentAlignPos.Parent then
+		currentAlignPos = Instance.new("AlignPosition")
+		currentAlignPos.Mode = Enum.PositionAlignmentMode.OneAttachment
+		currentAlignPos.Attachment0 = currentAttachment
+		currentAlignPos.ApplyAtCenterOfMass = true
+		currentAlignPos.RigidityEnabled = false
+		currentAlignPos.MaxForce = MAX_FORCE
+		currentAlignPos.MaxVelocity = MAX_SPEED
+		currentAlignPos.Responsiveness = 200
+		currentAlignPos.Position = manualTargetPos
+		currentAlignPos.Parent = part
+	end
+
+	if not currentAlignOri or not currentAlignOri.Parent then
+		currentAlignOri = Instance.new("AlignOrientation")
+		currentAlignOri.Mode = Enum.OrientationAlignmentMode.OneAttachment
+		currentAlignOri.Attachment0 = currentAttachment
+		currentAlignOri.RigidityEnabled = false
+		currentAlignOri.MaxTorque = MAX_TORQUE
+		currentAlignOri.MaxAngularVelocity = MAX_SPEED
+		currentAlignOri.Responsiveness = 200
+		currentAlignOri.CFrame = targetRotation
+		currentAlignOri.Parent = part
+	end
 end
 
 -- Cleanup Functions
@@ -180,6 +216,7 @@ end
 local function clearManagedParts()
 	for part, data in pairs(managedParts) do
 		if data.align then data.align:Destroy() end
+		if data.ori then data.ori:Destroy() end
 		if data.att then data.att:Destroy() end
 		if part and part.Parent then part.CanCollide = data.origCollide end
 	end
@@ -513,9 +550,9 @@ local OrbitHUD, OrbitBody = createFloatingWindow(
 	"OrbitHUD",
 	"Orbit Settings",
 	Color3.fromRGB(0, 210, 140),
-	UDim2.new(0, 200, 0, 115),
-	Vector2.new(165, 100),
-	Vector2.new(300, 200),
+	UDim2.new(0, 200, 0, 150),
+	Vector2.new(165, 110),
+	Vector2.new(300, 220),
 	"Orbit Mode"
 )
 
@@ -534,6 +571,8 @@ local obCorner = Instance.new("UICorner")
 obCorner.CornerRadius = UDim.new(0, 6)
 obCorner.Parent = orbitDistBox
 local btnOrbitPlus = makeStyledButton(orbitRow, "+ 2", Color3.fromRGB(45, 52, 66))
+
+local btnOrbitStop = makeStyledButton(OrbitBody, "Stop / Release All", Color3.fromRGB(155, 55, 65), 28)
 
 local orbitHint = Instance.new("TextLabel")
 orbitHint.Size = UDim2.new(1, 0, 0, 20)
@@ -603,12 +642,20 @@ end)
 btnPullIn.MouseButton1Click:Connect(function()
 	if selectedPart then
 		dragDistance = math.max(2, dragDistance - pullIncrement)
+		local dir = (manualTargetPos - Camera.CFrame.Position)
+		if dir.Magnitude > 0.01 then
+			manualTargetPos = Camera.CFrame.Position + (dir.Unit * dragDistance)
+		end
 	end
 end)
 
 btnPushOut.MouseButton1Click:Connect(function()
 	if selectedPart then
 		dragDistance = math.min(500, dragDistance + pullIncrement)
+		local dir = (manualTargetPos - Camera.CFrame.Position)
+		if dir.Magnitude > 0.01 then
+			manualTargetPos = Camera.CFrame.Position + (dir.Unit * dragDistance)
+		end
 	end
 end)
 
@@ -650,6 +697,10 @@ orbitDistBox.FocusLost:Connect(function()
 		orbitDistance = math.clamp(num, 2, 150)
 	end
 	orbitDistBox.Text = tostring(orbitDistance)
+end)
+
+btnOrbitStop.MouseButton1Click:Connect(function()
+	clearManagedParts()
 end)
 
 -- Builder HUD Button Events
@@ -713,7 +764,7 @@ btnBuilderNoclip.MouseButton1Click:Connect(function()
 	builderNoclip = not builderNoclip
 	for _, entry in ipairs(buildParts) do
 		if entry.part and entry.part.Parent then
-			entry.part.CanCollide = not builderNoclip and entry.origCollide or false
+			entry.part.CanCollide = (not builderNoclip) and entry.origCollide or false
 		end
 	end
 	updateBuilderButtons()
@@ -765,6 +816,7 @@ local function selectManualPart(hitPart, hitPosition)
 
 	selectedPart = hitPart
 	dragDistance = (hitPosition - Camera.CFrame.Position).Magnitude
+	manualTargetPos = hitPart.Position
 	targetRotation = hitPart.CFrame.Rotation
 
 	if autoClaimEnabled and not checkNetworkOwnership(hitPart) then
@@ -780,28 +832,7 @@ local function selectManualPart(hitPart, hitPosition)
 	currentHighlight.Parent = hitPart
 
 	hitPart.AssemblyLinearVelocity = Vector3.new(0, 0.1, 0)
-
-	currentAttachment = Instance.new("Attachment")
-	currentAttachment.Parent = hitPart
-
-	currentAlignPos = Instance.new("AlignPosition")
-	currentAlignPos.Mode = Enum.PositionAlignmentMode.OneAttachment
-	currentAlignPos.Attachment0 = currentAttachment
-	currentAlignPos.ApplyAtCenterOfMass = true
-	currentAlignPos.MaxForce = 1e7
-	currentAlignPos.MaxVelocity = math.huge
-	currentAlignPos.Responsiveness = 200
-	currentAlignPos.Position = hitPart.Position
-	currentAlignPos.Parent = hitPart
-
-	currentAlignOri = Instance.new("AlignOrientation")
-	currentAlignOri.Mode = Enum.OrientationAlignmentMode.OneAttachment
-	currentAlignOri.Attachment0 = currentAttachment
-	currentAlignOri.MaxTorque = 1e7
-	currentAlignOri.MaxAngularVelocity = math.huge
-	currentAlignOri.Responsiveness = 200
-	currentAlignOri.CFrame = targetRotation
-	currentAlignOri.Parent = hitPart
+	ensureManualConstraints(hitPart)
 end
 
 -- Builder Mode: Add Part
@@ -835,8 +866,9 @@ local function addBuildPart(hitPart, hitPosition)
 	alignPos.Mode = Enum.PositionAlignmentMode.OneAttachment
 	alignPos.Attachment0 = att
 	alignPos.ApplyAtCenterOfMass = true
-	alignPos.MaxForce = 1e7
-	alignPos.MaxVelocity = math.huge
+	alignPos.RigidityEnabled = false
+	alignPos.MaxForce = MAX_FORCE
+	alignPos.MaxVelocity = MAX_SPEED
 	alignPos.Responsiveness = 200
 	alignPos.Position = hitPart.Position
 	alignPos.Parent = hitPart
@@ -844,8 +876,9 @@ local function addBuildPart(hitPart, hitPosition)
 	local alignOri = Instance.new("AlignOrientation")
 	alignOri.Mode = Enum.OrientationAlignmentMode.OneAttachment
 	alignOri.Attachment0 = att
-	alignOri.MaxTorque = 1e7
-	alignOri.MaxAngularVelocity = math.huge
+	alignOri.RigidityEnabled = false
+	alignOri.MaxTorque = MAX_TORQUE
+	alignOri.MaxAngularVelocity = MAX_SPEED
 	alignOri.Responsiveness = 200
 	alignOri.CFrame = hitPart.CFrame.Rotation
 	alignOri.Parent = hitPart
@@ -924,6 +957,14 @@ MainTab:CreateInput({
 })
 
 MainTab:CreateButton({
+	Name = "Stop / Release All Parts",
+	Callback = function()
+		clearAll()
+		updateBuilderButtons()
+	end
+})
+
+MainTab:CreateButton({
 	Name = "Reopen Mode Controls",
 	Callback = function()
 		if hudClosedState[currentMode] ~= nil then
@@ -977,6 +1018,20 @@ ManualTab:CreateInput({
 })
 
 -- Rayfield Orbit & Trail Settings Tab
+ModeTab:CreateToggle({
+	Name = "Noclip Captured Parts",
+	CurrentValue = false,
+	Flag = "FollowNoclipToggle",
+	Callback = function(Value)
+		followNoclip = Value
+		for part, data in pairs(managedParts) do
+			if part and part.Parent then
+				part.CanCollide = (not followNoclip) and data.origCollide or false
+			end
+		end
+	end
+})
+
 ModeTab:CreateInput({
 	Name = "Orbit Distance (Studs)",
 	PlaceholderText = "8",
@@ -1105,6 +1160,26 @@ UserInputService.InputEnded:Connect(function(input)
 end)
 
 -- Orbit & Trail Capture Helpers
+local function ensureManagedConstraints(part, data)
+	if not data.att or not data.att.Parent then
+		data.att = Instance.new("Attachment")
+		data.att.Parent = part
+	end
+	if not data.align or not data.align.Parent then
+		local align = Instance.new("AlignPosition")
+		align.Mode = Enum.PositionAlignmentMode.OneAttachment
+		align.Attachment0 = data.att
+		align.ApplyAtCenterOfMass = true
+		align.RigidityEnabled = false
+		align.MaxForce = MAX_FORCE
+		align.MaxVelocity = MAX_SPEED
+		align.Responsiveness = 200
+		align.Position = part.Position
+		align.Parent = part
+		data.align = align
+	end
+end
+
 local function scanAndCaptureParts(char, hrp)
 	boostSimulationRadius()
 
@@ -1116,37 +1191,29 @@ local function scanAndCaptureParts(char, hrp)
 	for _, part in ipairs(nearby) do
 		if not managedParts[part] and isValidUnanchoredPart(part) then
 			local origCollide = part.CanCollide
-			part.CanCollide = false
+			if followNoclip then
+				part.CanCollide = false
+			end
 			part.AssemblyLinearVelocity = Vector3.new(0, 0.1, 0)
 
-			local att = Instance.new("Attachment")
-			att.Parent = part
-
-			local align = Instance.new("AlignPosition")
-			align.Mode = Enum.PositionAlignmentMode.OneAttachment
-			align.Attachment0 = att
-			align.ApplyAtCenterOfMass = true
-			align.MaxForce = 1e7
-			align.MaxVelocity = math.huge
-			align.Responsiveness = 150
-			align.Position = part.Position
-			align.Parent = part
-
-			managedParts[part] = {
-				att = att,
-				align = align,
+			local data = {
+				att = nil,
+				align = nil,
 				origCollide = origCollide
 			}
+			ensureManagedConstraints(part, data)
+
+			managedParts[part] = data
 			table.insert(trailOrder, part)
 		end
 	end
 end
 
-local function pruneManagedParts(hrp)
+local function pruneManagedParts()
 	for i = #trailOrder, 1, -1 do
 		local part = trailOrder[i]
 		local data = managedParts[part]
-		if not part or not part.Parent or part.Anchored or not data or (part.Position - hrp.Position).Magnitude > (captureRadius + 40) then
+		if not part or not part.Parent or part.Anchored or not data then
 			if data then
 				if data.align then data.align:Destroy() end
 				if data.att then data.att:Destroy() end
@@ -1155,7 +1222,13 @@ local function pruneManagedParts(hrp)
 			managedParts[part] = nil
 			table.remove(trailOrder, i)
 		else
-			part.CanCollide = false
+			ensureManagedConstraints(part, data)
+			if followNoclip then
+				part.CanCollide = false
+			end
+			if part.AssemblyLinearVelocity.Magnitude < 0.05 then
+				part.AssemblyLinearVelocity = Vector3.new(0, 0.05, 0)
+			end
 		end
 	end
 end
@@ -1171,12 +1244,17 @@ RunService.Heartbeat:Connect(function()
 			manualStatus.Text = "Double-tap part to select"
 			return
 		end
-		if not selectedPart.Parent or selectedPart.Anchored or not currentAlignPos then
+		if not selectedPart.Parent or selectedPart.Anchored then
 			clearManualSelection()
 			return
 		end
 
+		ensureManualConstraints(selectedPart)
+
 		local owned = checkNetworkOwnership(selectedPart)
+		if not owned and autoClaimEnabled then
+			claimOwnership(selectedPart)
+		end
 		if currentHighlight then
 			currentHighlight.FillColor = owned and Color3.fromRGB(0, 170, 255) or Color3.fromRGB(255, 140, 0)
 		end
@@ -1184,12 +1262,13 @@ RunService.Heartbeat:Connect(function()
 
 		if lastScreenPos then
 			local ray = Camera:ScreenPointToRay(lastScreenPos.X, lastScreenPos.Y)
-			currentAlignPos.Position = ray.Origin + (ray.Direction * dragDistance)
-		else
-			local dir = (currentAlignPos.Position - Camera.CFrame.Position)
-			if dir.Magnitude > 0.01 then
-				currentAlignPos.Position = Camera.CFrame.Position + (dir.Unit * dragDistance)
-			end
+			manualTargetPos = ray.Origin + (ray.Direction * dragDistance)
+		end
+
+		currentAlignPos.Position = manualTargetPos
+		currentAlignOri.CFrame = targetRotation
+		if selectedPart.AssemblyLinearVelocity.Magnitude < 0.05 then
+			selectedPart.AssemblyLinearVelocity = Vector3.new(0, 0.05, 0)
 		end
 
 	elseif currentMode == "Orbit Mode" or currentMode == "Trail Mode" then
@@ -1205,7 +1284,7 @@ RunService.Heartbeat:Connect(function()
 			scanAndCaptureParts(char, hrp)
 		end
 
-		pruneManagedParts(hrp)
+		pruneManagedParts()
 
 		if currentMode == "Orbit Mode" then
 			local count = #trailOrder
@@ -1321,7 +1400,7 @@ RunService.Heartbeat:Connect(function()
 				local worldCF = structureAnchorCFrame * entry.relCFrame
 				entry.alignPos.Position = worldCF.Position
 				entry.alignOri.CFrame = worldCF.Rotation
-				if builderNoclip or builderFollowMode ~= "OFF" then
+				if builderNoclip then
 					entry.part.CanCollide = false
 				end
 			end
