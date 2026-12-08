@@ -1,6 +1,7 @@
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
 local Workspace = game:GetService("Workspace")
 local CoreGui = game:GetService("CoreGui")
 
@@ -11,16 +12,16 @@ local Camera = Workspace.CurrentCamera
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 
 local Window = Rayfield:CreateWindow({
-	Name = "Telekinesis Hub",
-	LoadingTitle = "Loading UI...",
-	LoadingSubtitle = "Manual | Orbit | Trail | Builder",
+	Name = "Telekinesis Hub Pro",
+	LoadingTitle = "Telekinesis Hub Pro",
+	LoadingSubtitle = "Precision Physics | Mobile Optimized",
 	ConfigurationSaving = {
 		Enabled = false
 	}
 })
 
 local MainTab = Window:CreateTab("Main", 4483362458)
-local ManualTab = Window:CreateTab("Manual Settings", 4483362458)
+local ManualTab = Window:CreateTab("Manual & Fling", 4483362458)
 local ModeTab = Window:CreateTab("Orbit & Trail", 4483362458)
 
 -- Core State
@@ -29,6 +30,7 @@ local currentMode = "Manual Clicking" -- "Manual Clicking" | "Orbit Mode" | "Tra
 local captureRadius = 70
 local autoClaimEnabled = false
 local autoReclaimOnHit = true
+local ignoreSelfCollide = true
 local isClaiming = false
 
 -- Finite high solver limits (prevents PGS NaN/drop on hard collisions while keeping real collisions)
@@ -57,12 +59,16 @@ local currentAttachment = nil
 local currentAlignPos = nil
 local currentAlignOri = nil
 local currentFlingSpin = nil
+local currentSelfNoCollide = nil
+local currentBeam = nil
+local currentBeamTargetAtt = nil
+local currentBeamTargetPart = nil
 
 -- Double-tap settings
 local lastTapTime = 0
 local lastTapPos = Vector2.new(0, 0)
 local DOUBLE_TAP_TIME = 0.35
-local DOUBLE_TAP_DIST = 55
+local DOUBLE_TAP_DIST = 60
 
 -- Orbit & Trail State
 local orbitDistance = 8
@@ -70,7 +76,7 @@ local orbitSpeed = 2
 local orbitAngle = 0
 local trailSpacing = 4.5
 local followNoclip = false
-local managedParts = {} -- [BasePart] = { att, align, origCollide, wasOwned }
+local managedParts = {} -- [BasePart] = { att, align, noCollide, origCollide, wasOwned }
 local trailOrder = {}
 local trailHistory = {}
 local lastScanTime = 0
@@ -83,8 +89,9 @@ local buildDragDistance = 15
 local isStructureSubmitted = false
 local structureAnchorCFrame = CFrame.new()
 local structureDragDistance = 15
-local builderFollowMode = "OFF"
+local builderFollowMode = "OFF" -- "OFF" | "Behind" | "Orbit"
 local builderNoclip = false
+local builderSnapSize = 0 -- 0 = Off, 1, 2, 4 studs
 
 -- Helpers
 local function getGuiParent()
@@ -108,6 +115,9 @@ local function isValidUnanchoredPart(part)
 		return false
 	end
 	if part:IsA("Terrain") or part.Anchored then
+		return false
+	end
+	if part.Name == "_TK_BeamAnchor" then
 		return false
 	end
 	if LocalPlayer.Character and part:IsDescendantOf(LocalPlayer.Character) then
@@ -136,6 +146,17 @@ local function boostSimulationRadius()
 	elseif typeof(sethiddenproperty) == "function" then
 		pcall(sethiddenproperty, LocalPlayer, "SimulationRadius", math.max(captureRadius + 50, 1000))
 	end
+end
+
+local function snapVector(vec, step)
+	if not step or step <= 0 then
+		return vec
+	end
+	return Vector3.new(
+		math.round(vec.X / step) * step,
+		math.round(vec.Y / step) * step,
+		math.round(vec.Z / step) * step
+	)
 end
 
 local function claimOwnership(part)
@@ -175,6 +196,60 @@ local function claimOwnership(part)
 		end
 		isClaiming = false
 	end)
+end
+
+local function createNoCollideWithSelf(part)
+	if not ignoreSelfCollide then
+		return nil
+	end
+	local char = LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not hrp then
+		return nil
+	end
+	local ncc = Instance.new("NoCollisionConstraint")
+	ncc.Part0 = part
+	ncc.Part1 = hrp
+	ncc.Parent = part
+	return ncc
+end
+
+-- Telekinesis Visual Beam (connects your character to the held object)
+local function destroyManualBeam()
+	if currentBeam then currentBeam:Destroy() currentBeam = nil end
+	if currentBeamTargetAtt then currentBeamTargetAtt:Destroy() currentBeamTargetAtt = nil end
+	if currentBeamTargetPart then currentBeamTargetPart:Destroy() currentBeamTargetPart = nil end
+end
+
+local function ensureManualBeam(part)
+	local char = LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not hrp or not currentAttachment then
+		return
+	end
+
+	if not currentBeamTargetAtt or currentBeamTargetAtt.Parent ~= hrp then
+		if currentBeamTargetAtt then currentBeamTargetAtt:Destroy() end
+		currentBeamTargetAtt = Instance.new("Attachment")
+		currentBeamTargetAtt.Parent = hrp
+	end
+
+	if not currentBeam or not currentBeam.Parent then
+		currentBeam = Instance.new("Beam")
+		currentBeam.Attachment0 = currentBeamTargetAtt
+		currentBeam.Attachment1 = currentAttachment
+		currentBeam.Width0 = 0.12
+		currentBeam.Width1 = 0.22
+		currentBeam.FaceCamera = true
+		currentBeam.LightEmission = 1
+		currentBeam.CurveSize0 = 2
+		currentBeam.CurveSize1 = -2
+		currentBeam.Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0.2),
+			NumberSequenceKeypoint.new(1, 0.5)
+		})
+		currentBeam.Parent = part
+	end
 end
 
 local function ensureManualConstraints(part)
@@ -217,17 +292,27 @@ local function ensureManualConstraints(part)
 		currentFlingSpin.Parent = part
 	end
 
+	if ignoreSelfCollide and (not currentSelfNoCollide or not currentSelfNoCollide.Parent) then
+		currentSelfNoCollide = createNoCollideWithSelf(part)
+	elseif not ignoreSelfCollide and currentSelfNoCollide then
+		currentSelfNoCollide:Destroy()
+		currentSelfNoCollide = nil
+	end
+
 	currentAlignOri.Enabled = not manualFlingEnabled
 	currentFlingSpin.Enabled = manualFlingEnabled
 	currentFlingSpin.AngularVelocity = Vector3.new(flingSpinSpeed, flingSpinSpeed, flingSpinSpeed)
+	ensureManualBeam(part)
 end
 
 -- Cleanup Functions
 local function clearManualSelection()
+	destroyManualBeam()
 	if currentHighlight then currentHighlight:Destroy() currentHighlight = nil end
 	if currentAlignPos then currentAlignPos:Destroy() currentAlignPos = nil end
 	if currentAlignOri then currentAlignOri:Destroy() currentAlignOri = nil end
 	if currentFlingSpin then currentFlingSpin:Destroy() currentFlingSpin = nil end
+	if currentSelfNoCollide then currentSelfNoCollide:Destroy() currentSelfNoCollide = nil end
 	if currentAttachment then currentAttachment:Destroy() currentAttachment = nil end
 	selectedPart = nil
 	selectedWasOwned = false
@@ -238,6 +323,7 @@ end
 local function clearManagedParts()
 	for part, data in pairs(managedParts) do
 		if data.align then data.align:Destroy() end
+		if data.noCollide then data.noCollide:Destroy() end
 		if data.att then data.att:Destroy() end
 		if part and part.Parent then part.CanCollide = data.origCollide end
 	end
@@ -254,6 +340,7 @@ local function removeBuildPart(part)
 	if entry.highlight then entry.highlight:Destroy() end
 	if entry.alignPos then entry.alignPos:Destroy() end
 	if entry.alignOri then entry.alignOri:Destroy() end
+	if entry.noCollide then entry.noCollide:Destroy() end
 	if entry.att then entry.att:Destroy() end
 	if part and part.Parent then
 		part.CanCollide = entry.origCollide
@@ -279,6 +366,7 @@ local function clearBuilderParts()
 		if entry.highlight then entry.highlight:Destroy() end
 		if entry.alignPos then entry.alignPos:Destroy() end
 		if entry.alignOri then entry.alignOri:Destroy() end
+		if entry.noCollide then entry.noCollide:Destroy() end
 		if entry.att then entry.att:Destroy() end
 		if entry.part and entry.part.Parent then
 			entry.part.CanCollide = entry.origCollide
@@ -299,9 +387,9 @@ local function clearAll()
 	clearBuilderParts()
 end
 
--- Polished Draggable, Resizable, Closable Window System
+-- Polished Cyberpunk Draggable, Resizable, Minimizable, Closable Window System
 local ScreenGui = Instance.new("ScreenGui")
-ScreenGui.Name = "TelekinesisContextHUD"
+ScreenGui.Name = "TelekinesisProHUD"
 ScreenGui.ResetOnSpawn = false
 ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 ScreenGui.Parent = getGuiParent()
@@ -313,46 +401,104 @@ local hudClosedState = {
 	["Builder Mode"] = false
 }
 
+-- Draggable Floating Reopen Pill
 local ReopenPill = Instance.new("TextButton")
 ReopenPill.Name = "ReopenHUDButton"
-ReopenPill.Size = UDim2.new(0, 125, 0, 34)
-ReopenPill.Position = UDim2.new(1, -140, 0, 16)
-ReopenPill.BackgroundColor3 = Color3.fromRGB(24, 28, 36)
-ReopenPill.TextColor3 = Color3.fromRGB(0, 185, 255)
+ReopenPill.Size = UDim2.new(0, 136, 0, 36)
+ReopenPill.Position = UDim2.new(1, -152, 0, 16)
+ReopenPill.BackgroundColor3 = Color3.fromRGB(16, 19, 26)
+ReopenPill.TextColor3 = Color3.fromRGB(0, 195, 255)
 ReopenPill.Font = Enum.Font.GothamBold
 ReopenPill.TextSize = 12
-ReopenPill.Text = "Open Controls"
+ReopenPill.Text = "⚡ Open Controls"
 ReopenPill.Visible = false
 ReopenPill.Parent = ScreenGui
 
 local pillCorner = Instance.new("UICorner")
-pillCorner.CornerRadius = UDim.new(0, 17)
+pillCorner.CornerRadius = UDim.new(0, 18)
 pillCorner.Parent = ReopenPill
 
 local pillStroke = Instance.new("UIStroke")
-pillStroke.Color = Color3.fromRGB(0, 170, 255)
+pillStroke.Color = Color3.fromRGB(0, 175, 255)
 pillStroke.Thickness = 1.5
 pillStroke.Parent = ReopenPill
+
+-- Make ReopenPill draggable (distinguishes tap vs drag)
+do
+	local pillDragInput, pillStartPos, pillFrameStart
+	local pillDragged = false
+	ReopenPill.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			pillDragInput = input
+			pillStartPos = input.Position
+			pillFrameStart = ReopenPill.Position
+			pillDragged = false
+		end
+	end)
+	local function movePill(input)
+		if input == pillDragInput then
+			local delta = input.Position - pillStartPos
+			if delta.Magnitude > 6 then
+				pillDragged = true
+			end
+			ReopenPill.Position = UDim2.new(
+				pillFrameStart.X.Scale,
+				pillFrameStart.X.Offset + delta.X,
+				pillFrameStart.Y.Scale,
+				pillFrameStart.Y.Offset + delta.Y
+			)
+		end
+	end
+	UserInputService.InputChanged:Connect(movePill)
+	UserInputService.TouchMoved:Connect(movePill)
+	UserInputService.InputEnded:Connect(function(input)
+		if input == pillDragInput then
+			pillDragInput = nil
+			if not pillDragged and hudClosedState[currentMode] ~= nil then
+				hudClosedState[currentMode] = false
+				updateHUDVisibility()
+			end
+		end
+	end)
+end
+
+local function pulseButton(btn)
+	local orig = btn.BackgroundColor3
+	TweenService:Create(btn, TweenInfo.new(0.08, Enum.EasingStyle.Quad), {
+		BackgroundColor3 = orig:Lerp(Color3.new(1, 1, 1), 0.2)
+	}):Play()
+	task.delay(0.09, function()
+		if btn and btn.Parent then
+			TweenService:Create(btn, TweenInfo.new(0.12, Enum.EasingStyle.Quad), {
+				BackgroundColor3 = orig
+			}):Play()
+		end
+	end)
+end
 
 local function makeStyledButton(parent, text, bgColor, height)
 	local btn = Instance.new("TextButton")
 	btn.Size = UDim2.new(1, 0, 0, height or 30)
-	btn.BackgroundColor3 = bgColor or Color3.fromRGB(36, 40, 50)
-	btn.TextColor3 = Color3.fromRGB(245, 247, 250)
+	btn.BackgroundColor3 = bgColor or Color3.fromRGB(32, 36, 46)
+	btn.TextColor3 = Color3.fromRGB(245, 248, 255)
 	btn.Font = Enum.Font.GothamBold
 	btn.TextSize = 12
 	btn.Text = text
-	btn.AutoButtonColor = true
+	btn.AutoButtonColor = false
 	btn.Parent = parent
 
 	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0, 6)
+	corner.CornerRadius = UDim.new(0, 7)
 	corner.Parent = btn
 
 	local stroke = Instance.new("UIStroke")
-	stroke.Color = Color3.fromRGB(62, 68, 84)
+	stroke.Color = Color3.fromRGB(64, 72, 92)
 	stroke.Thickness = 1
 	stroke.Parent = btn
+
+	btn.MouseButton1Click:Connect(function()
+		pulseButton(btn)
+	end)
 
 	return btn
 end
@@ -360,7 +506,7 @@ end
 local function makeStyledBox(parent, defaultText, height)
 	local box = Instance.new("TextBox")
 	box.Size = UDim2.new(1, 0, 0, height or 30)
-	box.BackgroundColor3 = Color3.fromRGB(30, 34, 44)
+	box.BackgroundColor3 = Color3.fromRGB(24, 28, 36)
 	box.TextColor3 = Color3.fromRGB(255, 255, 255)
 	box.Font = Enum.Font.GothamBold
 	box.TextSize = 13
@@ -369,8 +515,13 @@ local function makeStyledBox(parent, defaultText, height)
 	box.Parent = parent
 
 	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0, 6)
+	corner.CornerRadius = UDim.new(0, 7)
 	corner.Parent = box
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(60, 68, 88)
+	stroke.Thickness = 1
+	stroke.Parent = box
 
 	return box
 end
@@ -380,35 +531,43 @@ local function createFloatingWindow(name, titleText, accentColor, defaultSize, m
 	frame.Name = name
 	frame.Size = defaultSize
 	frame.Position = UDim2.new(1, -(defaultSize.X.Offset + 16), 0.5, -(defaultSize.Y.Offset / 2))
-	frame.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
-	frame.BackgroundTransparency = 0.08
+	frame.BackgroundColor3 = Color3.fromRGB(14, 16, 22)
+	frame.BackgroundTransparency = 0.06
 	frame.ClipsDescendants = true
 	frame.Visible = false
 	frame.Parent = ScreenGui
 
 	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0, 10)
+	corner.CornerRadius = UDim.new(0, 12)
 	corner.Parent = frame
 
 	local stroke = Instance.new("UIStroke")
-	stroke.Color = Color3.fromRGB(55, 62, 78)
+	stroke.Color = accentColor:Lerp(Color3.fromRGB(50, 56, 72), 0.55)
 	stroke.Thickness = 1.5
 	stroke.Parent = frame
 
 	local header = Instance.new("Frame")
 	header.Name = "Header"
-	header.Size = UDim2.new(1, 0, 0, 32)
-	header.BackgroundColor3 = Color3.fromRGB(26, 29, 38)
+	header.Size = UDim2.new(1, 0, 0, 34)
+	header.BackgroundColor3 = Color3.fromRGB(24, 28, 38)
 	header.BorderSizePixel = 0
 	header.Parent = frame
 
+	local headerGrad = Instance.new("UIGradient")
+	headerGrad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(34, 38, 52)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(20, 23, 31))
+	})
+	headerGrad.Rotation = 90
+	headerGrad.Parent = header
+
 	local headerCorner = Instance.new("UICorner")
-	headerCorner.CornerRadius = UDim.new(0, 10)
+	headerCorner.CornerRadius = UDim.new(0, 12)
 	headerCorner.Parent = header
 
 	local accentBar = Instance.new("Frame")
 	accentBar.Size = UDim2.new(0, 4, 0, 18)
-	accentBar.Position = UDim2.new(0, 8, 0.5, -9)
+	accentBar.Position = UDim2.new(0, 10, 0.5, -9)
 	accentBar.BackgroundColor3 = accentColor
 	accentBar.BorderSizePixel = 0
 	accentBar.Parent = header
@@ -417,20 +576,33 @@ local function createFloatingWindow(name, titleText, accentColor, defaultSize, m
 	accentCorner.Parent = accentBar
 
 	local titleLabel = Instance.new("TextLabel")
-	titleLabel.Size = UDim2.new(1, -48, 1, 0)
-	titleLabel.Position = UDim2.new(0, 18, 0, 0)
+	titleLabel.Size = UDim2.new(1, -76, 1, 0)
+	titleLabel.Position = UDim2.new(0, 20, 0, 0)
 	titleLabel.BackgroundTransparency = 1
 	titleLabel.Text = titleText
-	titleLabel.TextColor3 = Color3.fromRGB(240, 244, 250)
+	titleLabel.TextColor3 = Color3.fromRGB(242, 246, 255)
 	titleLabel.Font = Enum.Font.GothamBold
 	titleLabel.TextSize = 13
 	titleLabel.TextXAlignment = Enum.TextXAlignment.Left
 	titleLabel.Parent = header
 
+	local minBtn = Instance.new("TextButton")
+	minBtn.Size = UDim2.new(0, 24, 0, 24)
+	minBtn.Position = UDim2.new(1, -56, 0.5, -12)
+	minBtn.BackgroundColor3 = Color3.fromRGB(48, 54, 70)
+	minBtn.TextColor3 = Color3.fromRGB(235, 240, 250)
+	minBtn.Font = Enum.Font.GothamBold
+	minBtn.TextSize = 14
+	minBtn.Text = "–"
+	minBtn.Parent = header
+	local minCorner = Instance.new("UICorner")
+	minCorner.CornerRadius = UDim.new(0, 6)
+	minCorner.Parent = minBtn
+
 	local closeBtn = Instance.new("TextButton")
 	closeBtn.Size = UDim2.new(0, 24, 0, 24)
 	closeBtn.Position = UDim2.new(1, -28, 0.5, -12)
-	closeBtn.BackgroundColor3 = Color3.fromRGB(170, 55, 65)
+	closeBtn.BackgroundColor3 = Color3.fromRGB(175, 52, 65)
 	closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 	closeBtn.Font = Enum.Font.GothamBold
 	closeBtn.TextSize = 14
@@ -442,8 +614,8 @@ local function createFloatingWindow(name, titleText, accentColor, defaultSize, m
 
 	local body = Instance.new("ScrollingFrame")
 	body.Name = "Body"
-	body.Size = UDim2.new(1, -12, 1, -50)
-	body.Position = UDim2.new(0, 6, 0, 36)
+	body.Size = UDim2.new(1, -12, 1, -54)
+	body.Position = UDim2.new(0, 6, 0, 38)
 	body.BackgroundTransparency = 1
 	body.BorderSizePixel = 0
 	body.ScrollBarThickness = 4
@@ -466,18 +638,42 @@ local function createFloatingWindow(name, titleText, accentColor, defaultSize, m
 
 	local resizeGrip = Instance.new("TextButton")
 	resizeGrip.Name = "ResizeGrip"
-	resizeGrip.Size = UDim2.new(0, 18, 0, 18)
-	resizeGrip.Position = UDim2.new(1, -18, 1, -18)
-	resizeGrip.BackgroundColor3 = Color3.fromRGB(45, 52, 66)
-	resizeGrip.TextColor3 = Color3.fromRGB(200, 210, 225)
+	resizeGrip.Size = UDim2.new(0, 20, 0, 20)
+	resizeGrip.Position = UDim2.new(1, -20, 1, -20)
+	resizeGrip.BackgroundColor3 = Color3.fromRGB(40, 46, 60)
+	resizeGrip.TextColor3 = accentColor
 	resizeGrip.Font = Enum.Font.GothamBold
-	resizeGrip.TextSize = 11
+	resizeGrip.TextSize = 12
 	resizeGrip.Text = "↘"
 	resizeGrip.Parent = frame
 	local gripCorner = Instance.new("UICorner")
-	gripCorner.CornerRadius = UDim.new(0, 4)
+	gripCorner.CornerRadius = UDim.new(0, 5)
 	gripCorner.Parent = resizeGrip
 
+	-- Minimize Toggle
+	local isMinimized = false
+	local expandedSize = defaultSize
+	minBtn.MouseButton1Click:Connect(function()
+		isMinimized = not isMinimized
+		if isMinimized then
+			expandedSize = frame.Size
+			body.Visible = false
+			resizeGrip.Visible = false
+			TweenService:Create(frame, TweenInfo.new(0.18, Enum.EasingStyle.Quad), {
+				Size = UDim2.new(0, expandedSize.X.Offset, 0, 34)
+			}):Play()
+			minBtn.Text = "+"
+		else
+			body.Visible = true
+			resizeGrip.Visible = true
+			TweenService:Create(frame, TweenInfo.new(0.18, Enum.EasingStyle.Quad), {
+				Size = expandedSize
+			}):Play()
+			minBtn.Text = "–"
+		end
+	end)
+
+	-- Dragging & Resizing
 	local dragInput, dragStartPos, frameStartPos
 	header.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
@@ -505,11 +701,12 @@ local function createFloatingWindow(name, titleText, accentColor, defaultSize, m
 				frameStartPos.Y.Scale,
 				frameStartPos.Y.Offset + delta.Y
 			)
-		elseif input == resizeInput then
+		elseif input == resizeInput and not isMinimized then
 			local delta = input.Position - resizeStartPos
 			local newW = math.clamp(frameStartSize.X.Offset + delta.X, minSize.X, maxSize.X)
 			local newH = math.clamp(frameStartSize.Y.Offset + delta.Y, minSize.Y, maxSize.Y)
 			frame.Size = UDim2.new(0, newW, 0, newH)
+			expandedSize = frame.Size
 		end
 	end
 
@@ -552,16 +749,16 @@ end
 local ManualHUD, ManualBody = createFloatingWindow(
 	"ManualHUD",
 	"Manual Controls",
-	Color3.fromRGB(0, 170, 255),
-	UDim2.new(0, 200, 0, 260),
-	Vector2.new(165, 140),
-	Vector2.new(320, 360),
+	Color3.fromRGB(0, 175, 255),
+	UDim2.new(0, 210, 0, 295),
+	Vector2.new(175, 145),
+	Vector2.new(340, 400),
 	"Manual Clicking"
 )
 
 local manualPullRow = makeRow(ManualBody, 2, 30)
-local btnPullIn = makeStyledButton(manualPullRow, "Pull In (-)", Color3.fromRGB(40, 90, 155))
-local btnPushOut = makeStyledButton(manualPullRow, "Push Out (+)", Color3.fromRGB(40, 90, 155))
+local btnPullIn = makeStyledButton(manualPullRow, "Pull In (-)", Color3.fromRGB(38, 88, 155))
+local btnPushOut = makeStyledButton(manualPullRow, "Push Out (+)", Color3.fromRGB(38, 88, 155))
 
 local manualRotPlusRow = makeRow(ManualBody, 3, 28)
 local btnRotXp = makeStyledButton(manualRotPlusRow, "X+")
@@ -573,6 +770,7 @@ local btnRotXm = makeStyledButton(manualRotMinusRow, "X-")
 local btnRotYm = makeStyledButton(manualRotMinusRow, "Y-")
 local btnRotZm = makeStyledButton(manualRotMinusRow, "Z-")
 
+local btnResetRot = makeStyledButton(ManualBody, "Reset Rotation", Color3.fromRGB(48, 56, 74), 26)
 local btnFlingSpin = makeStyledButton(ManualBody, "Fling Spin: OFF", Color3.fromRGB(55, 58, 72), 28)
 local btnClaimManual = makeStyledButton(ManualBody, "Claim Ownership", Color3.fromRGB(185, 105, 30), 28)
 
@@ -590,15 +788,24 @@ manualStatus.Parent = ManualBody
 local OrbitHUD, OrbitBody = createFloatingWindow(
 	"OrbitHUD",
 	"Orbit Settings",
-	Color3.fromRGB(0, 210, 140),
-	UDim2.new(0, 210, 0, 215),
-	Vector2.new(175, 130),
-	Vector2.new(320, 300),
+	Color3.fromRGB(0, 215, 145),
+	UDim2.new(0, 215, 0, 240),
+	Vector2.new(180, 140),
+	Vector2.new(320, 320),
 	"Orbit Mode"
 )
 
+local orbitCountLabel = Instance.new("TextLabel")
+orbitCountLabel.Size = UDim2.new(1, 0, 0, 18)
+orbitCountLabel.BackgroundTransparency = 1
+orbitCountLabel.Text = "Captured: 0 parts"
+orbitCountLabel.TextColor3 = Color3.fromRGB(0, 215, 145)
+orbitCountLabel.Font = Enum.Font.GothamBold
+orbitCountLabel.TextSize = 11
+orbitCountLabel.Parent = OrbitBody
+
 local orbitDistHint = Instance.new("TextLabel")
-orbitDistHint.Size = UDim2.new(1, 0, 0, 18)
+orbitDistHint.Size = UDim2.new(1, 0, 0, 16)
 orbitDistHint.BackgroundTransparency = 1
 orbitDistHint.Text = "Orbit Distance (studs)"
 orbitDistHint.TextColor3 = Color3.fromRGB(170, 180, 195)
@@ -612,7 +819,7 @@ local orbitDistBox = makeStyledBox(orbitRow, tostring(orbitDistance), 30)
 local btnOrbitPlus = makeStyledButton(orbitRow, "+ 2", Color3.fromRGB(45, 52, 66))
 
 local orbitSpeedHint = Instance.new("TextLabel")
-orbitSpeedHint.Size = UDim2.new(1, 0, 0, 18)
+orbitSpeedHint.Size = UDim2.new(1, 0, 0, 16)
 orbitSpeedHint.BackgroundTransparency = 1
 orbitSpeedHint.Text = "Orbit Speed"
 orbitSpeedHint.TextColor3 = Color3.fromRGB(170, 180, 195)
@@ -625,21 +832,30 @@ local btnSpeedMinus = makeStyledButton(orbitSpeedRow, "- 0.5", Color3.fromRGB(45
 local orbitSpeedBox = makeStyledBox(orbitSpeedRow, tostring(orbitSpeed), 30)
 local btnSpeedPlus = makeStyledButton(orbitSpeedRow, "+ 0.5", Color3.fromRGB(45, 52, 66))
 
-local btnOrbitStop = makeStyledButton(OrbitBody, "Stop / Release All", Color3.fromRGB(155, 55, 65), 28)
+local btnOrbitStop = makeStyledButton(OrbitBody, "Stop / Release All", Color3.fromRGB(165, 52, 65), 28)
 
 -- 3. Trail Mode HUD
 local TrailHUD, TrailBody = createFloatingWindow(
 	"TrailHUD",
 	"Trail Settings",
 	Color3.fromRGB(255, 175, 65),
-	UDim2.new(0, 205, 0, 145),
-	Vector2.new(170, 110),
-	Vector2.new(300, 220),
+	UDim2.new(0, 210, 0, 170),
+	Vector2.new(175, 120),
+	Vector2.new(310, 240),
 	"Trail Mode"
 )
 
+local trailCountLabel = Instance.new("TextLabel")
+trailCountLabel.Size = UDim2.new(1, 0, 0, 18)
+trailCountLabel.BackgroundTransparency = 1
+trailCountLabel.Text = "Trail Length: 0 parts"
+trailCountLabel.TextColor3 = Color3.fromRGB(255, 175, 65)
+trailCountLabel.Font = Enum.Font.GothamBold
+trailCountLabel.TextSize = 11
+trailCountLabel.Parent = TrailBody
+
 local trailHint = Instance.new("TextLabel")
-trailHint.Size = UDim2.new(1, 0, 0, 18)
+trailHint.Size = UDim2.new(1, 0, 0, 16)
 trailHint.BackgroundTransparency = 1
 trailHint.Text = "Gap Between Objects (studs)"
 trailHint.TextColor3 = Color3.fromRGB(170, 180, 195)
@@ -652,21 +868,21 @@ local btnTrailMinus = makeStyledButton(trailRow, "- 1", Color3.fromRGB(45, 52, 6
 local trailGapBox = makeStyledBox(trailRow, tostring(trailSpacing), 30)
 local btnTrailPlus = makeStyledButton(trailRow, "+ 1", Color3.fromRGB(45, 52, 66))
 
-local btnTrailStop = makeStyledButton(TrailBody, "Stop / Release All", Color3.fromRGB(155, 55, 65), 28)
+local btnTrailStop = makeStyledButton(TrailBody, "Stop / Release All", Color3.fromRGB(165, 52, 65), 28)
 
 -- 4. Builder Mode HUD
 local BuilderHUD, BuilderBody = createFloatingWindow(
 	"BuilderHUD",
 	"Structure Builder",
 	Color3.fromRGB(165, 105, 255),
-	UDim2.new(0, 210, 0, 265),
-	Vector2.new(180, 155),
-	Vector2.new(340, 400),
+	UDim2.new(0, 215, 0, 310),
+	Vector2.new(185, 165),
+	Vector2.new(350, 440),
 	"Builder Mode"
 )
 
 local builderStatus = Instance.new("TextLabel")
-builderStatus.Size = UDim2.new(1, 0, 0, 22)
+builderStatus.Size = UDim2.new(1, 0, 0, 20)
 builderStatus.BackgroundTransparency = 1
 builderStatus.Text = "Parts: 0 | Building"
 builderStatus.TextColor3 = Color3.fromRGB(205, 175, 255)
@@ -675,13 +891,19 @@ builderStatus.TextSize = 12
 builderStatus.Parent = BuilderBody
 
 local btnSubmitStructure = makeStyledButton(BuilderBody, "Submit Structure", Color3.fromRGB(95, 65, 190), 30)
-local btnDeselectAll = makeStyledButton(BuilderBody, "Deselect All", Color3.fromRGB(155, 55, 65), 28)
-local btnBuilderFollow = makeStyledButton(BuilderBody, "Follow: OFF", Color3.fromRGB(45, 52, 66), 28)
-local btnBuilderNoclip = makeStyledButton(BuilderBody, "Noclip: OFF", Color3.fromRGB(45, 52, 66), 28)
+local btnDeselectAll = makeStyledButton(BuilderBody, "Deselect All", Color3.fromRGB(165, 52, 65), 28)
+
+local builderModeRow = makeRow(BuilderBody, 2, 28)
+local btnBuilderFollow = makeStyledButton(builderModeRow, "Follow: OFF", Color3.fromRGB(45, 52, 66))
+local btnBuilderNoclip = makeStyledButton(builderModeRow, "Noclip: OFF", Color3.fromRGB(45, 52, 66))
+
+local builderUtilRow = makeRow(BuilderBody, 2, 28)
+local btnBuilderSnap = makeStyledButton(builderUtilRow, "Snap: OFF", Color3.fromRGB(45, 52, 66))
+local btnBuilderResetRot = makeStyledButton(builderUtilRow, "Reset Rot", Color3.fromRGB(48, 56, 74))
 
 local builderPullRow = makeRow(BuilderBody, 2, 28)
-local btnBuildPullIn = makeStyledButton(builderPullRow, "Pull (-)", Color3.fromRGB(40, 90, 155))
-local btnBuildPushOut = makeStyledButton(builderPullRow, "Push (+)", Color3.fromRGB(40, 90, 155))
+local btnBuildPullIn = makeStyledButton(builderPullRow, "Pull (-)", Color3.fromRGB(38, 88, 155))
+local btnBuildPushOut = makeStyledButton(builderPullRow, "Push (+)", Color3.fromRGB(38, 88, 155))
 
 local builderRotPlusRow = makeRow(BuilderBody, 3, 26)
 local btnBuildXp = makeStyledButton(builderRotPlusRow, "X+")
@@ -693,7 +915,7 @@ local btnBuildXm = makeStyledButton(builderRotMinusRow, "X-")
 local btnBuildYm = makeStyledButton(builderRotMinusRow, "Y-")
 local btnBuildZm = makeStyledButton(builderRotMinusRow, "Z-")
 
-local function updateHUDVisibility()
+function updateHUDVisibility()
 	ManualHUD.Visible = telekinesisEnabled and (currentMode == "Manual Clicking") and not hudClosedState["Manual Clicking"]
 	OrbitHUD.Visible = telekinesisEnabled and (currentMode == "Orbit Mode") and not hudClosedState["Orbit Mode"]
 	TrailHUD.Visible = telekinesisEnabled and (currentMode == "Trail Mode") and not hudClosedState["Trail Mode"]
@@ -702,13 +924,6 @@ local function updateHUDVisibility()
 	local hasHUDForMode = (hudClosedState[currentMode] ~= nil)
 	ReopenPill.Visible = telekinesisEnabled and hasHUDForMode and hudClosedState[currentMode] == true
 end
-
-ReopenPill.MouseButton1Click:Connect(function()
-	if hudClosedState[currentMode] ~= nil then
-		hudClosedState[currentMode] = false
-		updateHUDVisibility()
-	end
-end)
 
 -- Manual HUD Button Events
 btnPullIn.MouseButton1Click:Connect(function()
@@ -731,10 +946,17 @@ btnPushOut.MouseButton1Click:Connect(function()
 	end
 end)
 
+btnResetRot.MouseButton1Click:Connect(function()
+	targetRotation = CFrame.new()
+	if selectedPart and currentAlignOri then
+		currentAlignOri.CFrame = targetRotation
+	end
+end)
+
 btnFlingSpin.MouseButton1Click:Connect(function()
 	manualFlingEnabled = not manualFlingEnabled
 	btnFlingSpin.Text = manualFlingEnabled and "Fling Spin: ON" or "Fling Spin: OFF"
-	btnFlingSpin.BackgroundColor3 = manualFlingEnabled and Color3.fromRGB(190, 60, 75) or Color3.fromRGB(55, 58, 72)
+	btnFlingSpin.BackgroundColor3 = manualFlingEnabled and Color3.fromRGB(190, 55, 70) or Color3.fromRGB(55, 58, 72)
 	if selectedPart then
 		ensureManualConstraints(selectedPart)
 	end
@@ -828,10 +1050,12 @@ end)
 -- Builder HUD Button Events
 local function updateBuilderButtons()
 	btnSubmitStructure.Text = isStructureSubmitted and "Unfreeze / Edit" or "Submit Structure"
-	btnSubmitStructure.BackgroundColor3 = isStructureSubmitted and Color3.fromRGB(45, 130, 95) or Color3.fromRGB(95, 65, 190)
+	btnSubmitStructure.BackgroundColor3 = isStructureSubmitted and Color3.fromRGB(40, 135, 95) or Color3.fromRGB(95, 65, 190)
 	btnBuilderFollow.Text = "Follow: " .. builderFollowMode
 	btnBuilderNoclip.Text = builderNoclip and "Noclip: ON" or "Noclip: OFF"
 	btnBuilderNoclip.BackgroundColor3 = builderNoclip and Color3.fromRGB(45, 125, 165) or Color3.fromRGB(45, 52, 66)
+	btnBuilderSnap.Text = (builderSnapSize > 0) and ("Snap: " .. builderSnapSize) or "Snap: OFF"
+	btnBuilderSnap.BackgroundColor3 = (builderSnapSize > 0) and Color3.fromRGB(110, 75, 185) or Color3.fromRGB(45, 52, 66)
 end
 
 btnSubmitStructure.MouseButton1Click:Connect(function()
@@ -892,6 +1116,27 @@ btnBuilderNoclip.MouseButton1Click:Connect(function()
 	updateBuilderButtons()
 end)
 
+btnBuilderSnap.MouseButton1Click:Connect(function()
+	if builderSnapSize == 0 then
+		builderSnapSize = 1
+	elseif builderSnapSize == 1 then
+		builderSnapSize = 2
+	elseif builderSnapSize == 2 then
+		builderSnapSize = 4
+	else
+		builderSnapSize = 0
+	end
+	updateBuilderButtons()
+end)
+
+btnBuilderResetRot.MouseButton1Click:Connect(function()
+	if isStructureSubmitted then
+		structureAnchorCFrame = CFrame.new(structureAnchorCFrame.Position)
+	elseif focusedBuildEntry then
+		focusedBuildEntry.targetRot = CFrame.new()
+	end
+end)
+
 btnBuildPullIn.MouseButton1Click:Connect(function()
 	if isStructureSubmitted then
 		structureDragDistance = math.max(2, structureDragDistance - pullIncrement)
@@ -899,7 +1144,7 @@ btnBuildPullIn.MouseButton1Click:Connect(function()
 		buildDragDistance = math.max(2, buildDragDistance - pullIncrement)
 		local dir = (focusedBuildEntry.targetPos - Camera.CFrame.Position)
 		if dir.Magnitude > 0.01 then
-			focusedBuildEntry.targetPos = Camera.CFrame.Position + (dir.Unit * buildDragDistance)
+			focusedBuildEntry.targetPos = snapVector(Camera.CFrame.Position + (dir.Unit * buildDragDistance), builderSnapSize)
 		end
 	end
 end)
@@ -911,7 +1156,7 @@ btnBuildPushOut.MouseButton1Click:Connect(function()
 		buildDragDistance = math.min(500, buildDragDistance + pullIncrement)
 		local dir = (focusedBuildEntry.targetPos - Camera.CFrame.Position)
 		if dir.Magnitude > 0.01 then
-			focusedBuildEntry.targetPos = Camera.CFrame.Position + (dir.Unit * buildDragDistance)
+			focusedBuildEntry.targetPos = snapVector(Camera.CFrame.Position + (dir.Unit * buildDragDistance), builderSnapSize)
 		end
 	end
 end)
@@ -1013,7 +1258,8 @@ local function addBuildPart(hitPart, hitPosition)
 		att = att,
 		alignPos = alignPos,
 		alignOri = alignOri,
-		targetPos = hitPart.Position,
+		noCollide = createNoCollideWithSelf(hitPart),
+		targetPos = snapVector(hitPart.Position, builderSnapSize),
 		targetRot = hitPart.CFrame.Rotation,
 		origCollide = origCollide,
 		wasOwned = owned,
@@ -1077,6 +1323,15 @@ MainTab:CreateToggle({
 	end
 })
 
+MainTab:CreateToggle({
+	Name = "Ignore My Character Collision",
+	CurrentValue = true,
+	Flag = "IgnoreSelfToggle",
+	Callback = function(Value)
+		ignoreSelfCollide = Value
+	end
+})
+
 MainTab:CreateInput({
 	Name = "Capture Radius (Studs)",
 	PlaceholderText = "70",
@@ -1108,7 +1363,7 @@ MainTab:CreateButton({
 	end
 })
 
--- Rayfield Manual Settings Tab
+-- Rayfield Manual & Fling Tab
 ManualTab:CreateInput({
 	Name = "Pull In / Out Increment (Studs)",
 	PlaceholderText = "3",
@@ -1217,7 +1472,7 @@ ModeTab:CreateInput({
 	end
 })
 
--- Shared Raycast Helper
+-- High-Accuracy Mobile Raycast (exact Raycast first, Spherecast fallback for thin parts)
 local function raycastWorld(pos2D)
 	local ray = Camera:ScreenPointToRay(pos2D.X, pos2D.Y)
 	local rayParams = RaycastParams.new()
@@ -1225,7 +1480,20 @@ local function raycastWorld(pos2D)
 	if LocalPlayer.Character then
 		rayParams.FilterDescendantsInstances = { LocalPlayer.Character }
 	end
-	return Workspace:Raycast(ray.Origin, ray.Direction * 500, rayParams)
+
+	local exact = Workspace:Raycast(ray.Origin, ray.Direction * 500, rayParams)
+	if exact and isValidUnanchoredPart(exact.Instance) then
+		return exact
+	end
+
+	local ok, sphereHit = pcall(function()
+		return Workspace:Spherecast(ray.Origin, 1.25, ray.Direction * 500, rayParams)
+	end)
+	if ok and sphereHit and isValidUnanchoredPart(sphereHit.Instance) then
+		return sphereHit
+	end
+
+	return exact
 end
 
 -- Touch / Click Input
@@ -1319,6 +1587,15 @@ UserInputService.InputEnded:Connect(function(input)
 	end
 end)
 
+-- Respawn Safety
+LocalPlayer.CharacterAdded:Connect(function()
+	if currentBeamTargetAtt then
+		currentBeamTargetAtt:Destroy()
+		currentBeamTargetAtt = nil
+	end
+	table.clear(trailHistory)
+end)
+
 -- Orbit & Trail Capture Helpers
 local function ensureManagedConstraints(part, data)
 	if not data.att or not data.att.Parent then
@@ -1337,6 +1614,12 @@ local function ensureManagedConstraints(part, data)
 		align.Position = part.Position
 		align.Parent = part
 		data.align = align
+	end
+	if ignoreSelfCollide and (not data.noCollide or not data.noCollide.Parent) then
+		data.noCollide = createNoCollideWithSelf(part)
+	elseif not ignoreSelfCollide and data.noCollide then
+		data.noCollide:Destroy()
+		data.noCollide = nil
 	end
 end
 
@@ -1359,6 +1642,7 @@ local function scanAndCaptureParts(char, hrp)
 			local data = {
 				att = nil,
 				align = nil,
+				noCollide = nil,
 				origCollide = origCollide,
 				wasOwned = checkNetworkOwnership(part)
 			}
@@ -1377,6 +1661,7 @@ local function pruneManagedParts()
 		if not part or not part.Parent or part.Anchored or not data then
 			if data then
 				if data.align then data.align:Destroy() end
+				if data.noCollide then data.noCollide:Destroy() end
 				if data.att then data.att:Destroy() end
 				if part and part.Parent then part.CanCollide = data.origCollide end
 			end
@@ -1426,8 +1711,20 @@ RunService.Heartbeat:Connect(function(dt)
 		end
 
 		if currentHighlight then
-			currentHighlight.FillColor = owned and Color3.fromRGB(0, 170, 255) or Color3.fromRGB(255, 140, 0)
+			if manualFlingEnabled then
+				currentHighlight.FillColor = Color3.fromRGB(235, 55, 75)
+			elseif owned then
+				currentHighlight.FillColor = Color3.fromRGB(0, 185, 255)
+			else
+				currentHighlight.FillColor = Color3.fromRGB(255, 145, 0)
+			end
 		end
+
+		if currentBeam then
+			local beamColor = manualFlingEnabled and Color3.fromRGB(255, 65, 85) or (owned and Color3.fromRGB(0, 195, 255) or Color3.fromRGB(255, 145, 0))
+			currentBeam.Color = ColorSequence.new(beamColor)
+		end
+
 		manualStatus.Text = owned and ("Dist: " .. string.format("%.1f", dragDistance)) or "Reclaiming ownership..."
 
 		if lastScreenPos then
@@ -1456,6 +1753,9 @@ RunService.Heartbeat:Connect(function(dt)
 
 		pruneManagedParts()
 
+		orbitCountLabel.Text = "Captured: " .. tostring(#trailOrder) .. " parts"
+		trailCountLabel.Text = "Trail Length: " .. tostring(#trailOrder) .. " parts"
+
 		if currentMode == "Orbit Mode" then
 			orbitAngle = (orbitAngle + dt * orbitSpeed) % (math.pi * 2)
 			local count = #trailOrder
@@ -1478,7 +1778,7 @@ RunService.Heartbeat:Connect(function(dt)
 		elseif currentMode == "Trail Mode" then
 			if #trailHistory == 0 or (hrp.Position - trailHistory[1]).Magnitude >= 1.5 then
 				table.insert(trailHistory, 1, hrp.Position)
-				local maxHistory = math.max(50, #trailOrder * 10)
+				local maxHistory = math.max(60, #trailOrder * 12)
 				while #trailHistory > maxHistory do
 					table.remove(trailHistory)
 				end
@@ -1542,7 +1842,7 @@ RunService.Heartbeat:Connect(function(dt)
 		if not isStructureSubmitted then
 			if focusedBuildEntry and lastScreenPos then
 				local ray = Camera:ScreenPointToRay(lastScreenPos.X, lastScreenPos.Y)
-				focusedBuildEntry.targetPos = ray.Origin + (ray.Direction * buildDragDistance)
+				focusedBuildEntry.targetPos = snapVector(ray.Origin + (ray.Direction * buildDragDistance), builderSnapSize)
 			end
 
 			for _, entry in ipairs(buildParts) do
@@ -1565,7 +1865,7 @@ RunService.Heartbeat:Connect(function(dt)
 				structureAnchorCFrame = CFrame.new(hrp.Position + offset) * structureAnchorCFrame.Rotation
 			elseif lastScreenPos then
 				local ray = Camera:ScreenPointToRay(lastScreenPos.X, lastScreenPos.Y)
-				local newPos = ray.Origin + (ray.Direction * structureDragDistance)
+				local newPos = snapVector(ray.Origin + (ray.Direction * structureDragDistance), builderSnapSize)
 				structureAnchorCFrame = CFrame.new(newPos) * structureAnchorCFrame.Rotation
 			else
 				local dir = (structureAnchorCFrame.Position - Camera.CFrame.Position)
