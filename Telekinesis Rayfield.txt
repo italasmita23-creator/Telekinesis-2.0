@@ -25,11 +25,8 @@ local TuningTab = Window:CreateTab("Tuning", 4483362458)
 local enabled = false
 local mode = "Manual" -- "Manual" | "Orbit" | "Trail" | "Builder"
 local captureRadius = 70
-local autoClaim = false
-local autoReclaim = true
 local followNoclip = false
-local isClaiming = false
-local lastClaimTime = 0
+local passThroughPlayers = true -- Prevents player-contact physics stalls & ownership loss on your client
 
 local MAX_FORCE = 1e8
 local MAX_TORQUE = 1e8
@@ -37,15 +34,15 @@ local MAX_SPEED = 500
 
 -- Manual State
 local selPart = nil
-local selWasOwned = false
 local selDist = 15
 local selTargetPos = Vector3.zero
 local selTargetRot = CFrame.new()
 local flingOn = false
 local flingSpeed = 120
 local pullStep = 3
-local rotStep = 15
-local selHighlight, selAtt, selPos, selOri, selSpin, selNoCol, selBeam, selBeamAtt
+local rotStepX, rotStepY, rotStepZ = 15, 15, 15
+local selHighlight, selAtt, selPos, selOri, selSpin, selBeam, selBeamAtt
+local selNoCols = {}
 
 -- Touch / Drag State
 local activeDragInput = nil
@@ -58,7 +55,7 @@ local orbitDist = 8
 local orbitSpeed = 2
 local orbitAngle = 0
 local trailGap = 4.5
-local managed = {} -- [part] = { att, align, noCol, origCollide, wasOwned }
+local managed = {} -- [part] = { att, align, noCols, origCollide }
 local orderList = {}
 local pathHistory = {}
 local lastScan = 0
@@ -73,6 +70,7 @@ local buildAnchorCF = CFrame.new()
 local buildStructureDist = 15
 local buildFollow = "OFF" -- "OFF" | "Behind" | "Orbit"
 local buildNoclip = true
+local buildSnap = 0 -- 0, 1, 2, 4
 
 -- Helpers
 local function getGuiParent()
@@ -114,43 +112,50 @@ local function boostSim()
 	end
 end
 
-local function claimOwnership(part)
-	local now = os.clock()
-	if isClaiming or (now - lastClaimTime) < 0.35 or not part or not part.Parent or part.Anchored or isOwned(part) then
-		return
-	end
-	local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-	if not hrp then return end
-
-	isClaiming = true
-	lastClaimTime = now
-	task.spawn(function()
-		local savedCF = hrp.CFrame
-		local deadline = os.clock() + 0.35
-		boostSim()
-		while os.clock() < deadline and part and part.Parent and not part.Anchored do
-			hrp.CFrame = CFrame.new(part.Position + Vector3.new(0, 3, 4))
-			hrp.AssemblyLinearVelocity = Vector3.zero
-			part.AssemblyLinearVelocity = Vector3.new(0, 0.2, 0)
-			if isOwned(part) then break end
-			RunService.Heartbeat:Wait()
-		end
-		if hrp and hrp.Parent then
-			hrp.CFrame = savedCF
-			hrp.AssemblyLinearVelocity = Vector3.zero
-		end
-		isClaiming = false
-	end)
+local function snapVec(v, step)
+	if not step or step <= 0 then return v end
+	return Vector3.new(
+		math.round(v.X / step) * step,
+		math.round(v.Y / step) * step,
+		math.round(v.Z / step) * step
+	)
 end
 
-local function noCollideSelf(part)
+-- Create NoCollisionConstraints against own HRP (and optionally other players' characters)
+local function clearNoCols(list)
+	if not list then return end
+	for _, ncc in ipairs(list) do
+		if ncc then ncc:Destroy() end
+	end
+	table.clear(list)
+end
+
+local function buildNoCols(part)
+	local list = {}
 	local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-	if not hrp then return nil end
-	local ncc = Instance.new("NoCollisionConstraint")
-	ncc.Part0 = part
-	ncc.Part1 = hrp
-	ncc.Parent = part
-	return ncc
+	if hrp then
+		local ncc = Instance.new("NoCollisionConstraint")
+		ncc.Part0 = part
+		ncc.Part1 = hrp
+		ncc.Parent = part
+		table.insert(list, ncc)
+	end
+	if passThroughPlayers then
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LocalPlayer and plr.Character then
+				for _, desc in ipairs(plr.Character:GetChildren()) do
+					if desc:IsA("BasePart") then
+						local ncc = Instance.new("NoCollisionConstraint")
+						ncc.Part0 = part
+						ncc.Part1 = desc
+						ncc.Parent = part
+						table.insert(list, ncc)
+					end
+				end
+			end
+		end
+	end
+	return list
 end
 
 local function makePhysics(part, withOrientation)
@@ -192,10 +197,9 @@ local function clearManual()
 	if selPos then selPos:Destroy() selPos = nil end
 	if selOri then selOri:Destroy() selOri = nil end
 	if selSpin then selSpin:Destroy() selSpin = nil end
-	if selNoCol then selNoCol:Destroy() selNoCol = nil end
+	clearNoCols(selNoCols)
 	if selAtt then selAtt:Destroy() selAtt = nil end
 	selPart = nil
-	selWasOwned = false
 	activeDragInput = nil
 	dragScreenPos = nil
 end
@@ -203,7 +207,7 @@ end
 local function clearManaged()
 	for part, d in pairs(managed) do
 		if d.align then d.align:Destroy() end
-		if d.noCol then d.noCol:Destroy() end
+		clearNoCols(d.noCols)
 		if d.att then d.att:Destroy() end
 		if part and part.Parent then part.CanCollide = d.origCollide end
 	end
@@ -218,7 +222,7 @@ local function removeBuildPiece(part)
 	if e.hl then e.hl:Destroy() end
 	if e.pos then e.pos:Destroy() end
 	if e.ori then e.ori:Destroy() end
-	if e.noCol then e.noCol:Destroy() end
+	clearNoCols(e.noCols)
 	if e.att then e.att:Destroy() end
 	if part and part.Parent then part.CanCollide = e.origCollide end
 	buildMap[part] = nil
@@ -237,7 +241,7 @@ local function clearBuilder()
 		if e.hl then e.hl:Destroy() end
 		if e.pos then e.pos:Destroy() end
 		if e.ori then e.ori:Destroy() end
-		if e.noCol then e.noCol:Destroy() end
+		clearNoCols(e.noCols)
 		if e.att then e.att:Destroy() end
 		if e.part and e.part.Parent then e.part.CanCollide = e.origCollide end
 	end
@@ -272,9 +276,8 @@ local ACCENTS = {
 
 local hudClosed = false
 local hudMinimized = false
-local expandedSize = UDim2.new(0, 224, 0, 255)
+local expandedSize = UDim2.new(0, 228, 0, 290)
 
--- Reopen Pill (Draggable)
 local ReopenPill = Instance.new("TextButton")
 ReopenPill.Size = UDim2.new(0, 128, 0, 34)
 ReopenPill.Position = UDim2.new(1, -144, 0, 16)
@@ -290,10 +293,9 @@ local pillStroke = Instance.new("UIStroke", ReopenPill)
 pillStroke.Color = ACCENTS.Manual
 pillStroke.Thickness = 1.5
 
--- Main Unified HUD Window
 local MainHUD = Instance.new("Frame")
 MainHUD.Size = expandedSize
-MainHUD.Position = UDim2.new(1, -240, 0.5, -125)
+MainHUD.Position = UDim2.new(1, -244, 0.5, -145)
 MainHUD.BackgroundColor3 = Color3.fromRGB(17, 20, 28)
 MainHUD.BackgroundTransparency = 0.05
 MainHUD.ClipsDescendants = true
@@ -304,7 +306,6 @@ local hudStroke = Instance.new("UIStroke", MainHUD)
 hudStroke.Color = Color3.fromRGB(52, 58, 76)
 hudStroke.Thickness = 1.5
 
--- Header
 local Header = Instance.new("Frame")
 Header.Size = UDim2.new(1, 0, 0, 36)
 Header.BackgroundColor3 = Color3.fromRGB(24, 28, 38)
@@ -384,7 +385,7 @@ local function makePanel(name)
 	p.Visible = false
 	p.Parent = Body
 	local layout = Instance.new("UIListLayout", p)
-	layout.Padding = UDim.new(0, 7)
+	layout.Padding = UDim.new(0, 6)
 	layout.SortOrder = Enum.SortOrder.LayoutOrder
 	local pad = Instance.new("UIPadding", p)
 	pad.PaddingLeft = UDim.new(0, 4)
@@ -395,7 +396,7 @@ end
 
 local function makeBtn(parent, text, color, height)
 	local b = Instance.new("TextButton")
-	b.Size = UDim2.new(1, 0, 0, height or 30)
+	b.Size = UDim2.new(1, 0, 0, height or 28)
 	b.BackgroundColor3 = color or Color3.fromRGB(32, 37, 48)
 	b.TextColor3 = Color3.fromRGB(245, 248, 255)
 	b.Font = Enum.Font.GothamBold
@@ -418,7 +419,7 @@ end
 
 local function makeRow(parent, cols, height)
 	local r = Instance.new("Frame")
-	r.Size = UDim2.new(1, 0, 0, height or 30)
+	r.Size = UDim2.new(1, 0, 0, height or 28)
 	r.BackgroundTransparency = 1
 	r.Parent = parent
 	local g = Instance.new("UIGridLayout", r)
@@ -444,7 +445,7 @@ end
 
 local function makeBox(parent, defaultText)
 	local box = Instance.new("TextBox")
-	box.Size = UDim2.new(1, 0, 0, 30)
+	box.Size = UDim2.new(1, 0, 0, 28)
 	box.BackgroundColor3 = Color3.fromRGB(24, 28, 38)
 	box.TextColor3 = Color3.fromRGB(255, 255, 255)
 	box.Font = Enum.Font.GothamBold
@@ -462,65 +463,78 @@ local OrbitPanel = makePanel("OrbitPanel")
 local TrailPanel = makePanel("TrailPanel")
 local BuilderPanel = makePanel("BuilderPanel")
 
--- Manual Panel UI
+-- Manual Panel UI (with X+/X-, Y+/Y-, Z+/Z-, Reset, Fling)
 local manualStatus = makeLabel(ManualPanel, "Double-tap part to grab", ACCENTS.Manual)
 local mPullRow = makeRow(ManualPanel, 2, 30)
 local btnPullIn = makeBtn(mPullRow, "Pull -", Color3.fromRGB(37, 99, 235))
 local btnPushOut = makeBtn(mPullRow, "Push +", Color3.fromRGB(37, 99, 235))
 
-local mRotRow = makeRow(ManualPanel, 4, 28)
-local btnRotX = makeBtn(mRotRow, "Rot X")
-local btnRotY = makeBtn(mRotRow, "Rot Y")
-local btnRotZ = makeBtn(mRotRow, "Rot Z")
-local btnResetRot = makeBtn(mRotRow, "Reset", Color3.fromRGB(52, 60, 78))
+local mRotPlus = makeRow(ManualPanel, 3, 26)
+local btnRotXp = makeBtn(mRotPlus, "X+")
+local btnRotYp = makeBtn(mRotPlus, "Y+")
+local btnRotZp = makeBtn(mRotPlus, "Z+")
+
+local mRotMinus = makeRow(ManualPanel, 3, 26)
+local btnRotXm = makeBtn(mRotMinus, "X-")
+local btnRotYm = makeBtn(mRotMinus, "Y-")
+local btnRotZm = makeBtn(mRotMinus, "Z-")
 
 local mUtilRow = makeRow(ManualPanel, 2, 28)
+local btnResetRot = makeBtn(mUtilRow, "Reset Rot", Color3.fromRGB(52, 60, 78))
 local btnFling = makeBtn(mUtilRow, "Fling: OFF", Color3.fromRGB(52, 58, 72))
-local btnClaim = makeBtn(mUtilRow, "Claim", Color3.fromRGB(217, 119, 6))
 
 -- Orbit Panel UI
 local orbitStatus = makeLabel(OrbitPanel, "Captured: 0 parts", ACCENTS.Orbit)
 makeLabel(OrbitPanel, "Orbit Distance (studs)")
-local oDistRow = makeRow(OrbitPanel, 3, 30)
+local oDistRow = makeRow(OrbitPanel, 3, 28)
 local btnOrbitDistM = makeBtn(oDistRow, "- 2")
 local boxOrbitDist = makeBox(oDistRow, tostring(orbitDist))
 local btnOrbitDistP = makeBtn(oDistRow, "+ 2")
 
 makeLabel(OrbitPanel, "Orbit Speed")
-local oSpeedRow = makeRow(OrbitPanel, 3, 30)
+local oSpeedRow = makeRow(OrbitPanel, 3, 28)
 local btnOrbitSpdM = makeBtn(oSpeedRow, "- 0.5")
 local boxOrbitSpd = makeBox(oSpeedRow, tostring(orbitSpeed))
 local btnOrbitSpdP = makeBtn(oSpeedRow, "+ 0.5")
 
-local btnOrbitStop = makeBtn(OrbitPanel, "Release All", Color3.fromRGB(180, 56, 68))
+local btnOrbitStop = makeBtn(OrbitPanel, "Release All", Color3.fromRGB(180, 56, 68), 30)
 
 -- Trail Panel UI
 local trailStatus = makeLabel(TrailPanel, "Trail Length: 0 parts", ACCENTS.Trail)
 makeLabel(TrailPanel, "Gap Between Objects (studs)")
-local tGapRow = makeRow(TrailPanel, 3, 30)
+local tGapRow = makeRow(TrailPanel, 3, 28)
 local btnTrailM = makeBtn(tGapRow, "- 1")
 local boxTrailGap = makeBox(tGapRow, tostring(trailGap))
 local btnTrailP = makeBtn(tGapRow, "+ 1")
-local btnTrailStop = makeBtn(TrailPanel, "Release All", Color3.fromRGB(180, 56, 68))
+local btnTrailStop = makeBtn(TrailPanel, "Release All", Color3.fromRGB(180, 56, 68), 30)
 
--- Builder Panel UI (Clean, intuitive piece-by-piece workflow)
+-- Builder Panel UI
 local builderStatus = makeLabel(BuilderPanel, "Tap a part to place | 0 locked", ACCENTS.Builder)
-local btnLockNext = makeBtn(BuilderPanel, "Lock & Next Piece", Color3.fromRGB(16, 185, 129), 32)
-local btnAttachAll = makeBtn(BuilderPanel, "Attach & Move All", Color3.fromRGB(124, 58, 237), 32)
+local btnLockNext = makeBtn(BuilderPanel, "Lock & Next Piece", Color3.fromRGB(16, 185, 129), 30)
+local btnAttachAll = makeBtn(BuilderPanel, "Attach & Move All", Color3.fromRGB(124, 58, 237), 30)
 
-local bActionRow = makeRow(BuilderPanel, 2, 28)
+local bActionRow = makeRow(BuilderPanel, 2, 26)
 local btnBuildFollow = makeBtn(bActionRow, "Follow: OFF")
 local btnBuildClear = makeBtn(bActionRow, "Clear All", Color3.fromRGB(180, 56, 68))
 
-local bPullRow = makeRow(BuilderPanel, 2, 28)
+local bUtilRow = makeRow(BuilderPanel, 3, 26)
+local btnBuildSnap = makeBtn(bUtilRow, "Snap: OFF")
+local btnBuildReset = makeBtn(bUtilRow, "Reset")
+local btnBuildNoclip = makeBtn(bUtilRow, "Ghost: ON", Color3.fromRGB(37, 99, 235))
+
+local bPullRow = makeRow(BuilderPanel, 2, 26)
 local btnBuildPull = makeBtn(bPullRow, "Pull -", Color3.fromRGB(37, 99, 235))
 local btnBuildPush = makeBtn(bPullRow, "Push +", Color3.fromRGB(37, 99, 235))
 
-local bRotRow = makeRow(BuilderPanel, 4, 26)
-local btnBuildX = makeBtn(bRotRow, "X")
-local btnBuildY = makeBtn(bRotRow, "Y")
-local btnBuildZ = makeBtn(bRotRow, "Z")
-local btnBuildNoclip = makeBtn(bRotRow, "Ghost: ON", Color3.fromRGB(37, 99, 235))
+local bRotPlus = makeRow(BuilderPanel, 3, 26)
+local btnBuildXp = makeBtn(bRotPlus, "X+")
+local btnBuildYp = makeBtn(bRotPlus, "Y+")
+local btnBuildZp = makeBtn(bRotPlus, "Z+")
+
+local bRotMinus = makeRow(BuilderPanel, 3, 26)
+local btnBuildXm = makeBtn(bRotMinus, "X-")
+local btnBuildYm = makeBtn(bRotMinus, "Y-")
+local btnBuildZm = makeBtn(bRotMinus, "Z-")
 
 local function syncHUD()
 	local accent = ACCENTS[mode] or ACCENTS.Manual
@@ -546,6 +560,8 @@ local function syncBuilderButtons()
 	btnBuildFollow.Text = "Follow: " .. buildFollow
 	btnBuildNoclip.Text = buildNoclip and "Ghost: ON" or "Ghost: OFF"
 	btnBuildNoclip.BackgroundColor3 = buildNoclip and Color3.fromRGB(37, 99, 235) or Color3.fromRGB(52, 58, 72)
+	btnBuildSnap.Text = (buildSnap > 0) and ("Snap: " .. buildSnap) or "Snap: OFF"
+	btnBuildSnap.BackgroundColor3 = (buildSnap > 0) and Color3.fromRGB(124, 58, 237) or Color3.fromRGB(32, 37, 48)
 end
 
 -- Window Drag / Resize / Minimize / Close
@@ -585,7 +601,7 @@ do
 			MainHUD.Position = UDim2.new(winStart.X.Scale, winStart.X.Offset + d.X, winStart.Y.Scale, winStart.Y.Offset + d.Y)
 		elseif i == resIn and not hudMinimized then
 			local d = i.Position - resStart
-			expandedSize = UDim2.new(0, math.clamp(winSize.X.Offset + d.X, 185, 340), 0, math.clamp(winSize.Y.Offset + d.Y, 130, 420))
+			expandedSize = UDim2.new(0, math.clamp(winSize.X.Offset + d.X, 185, 360), 0, math.clamp(winSize.Y.Offset + d.Y, 130, 440))
 			MainHUD.Size = expandedSize
 		elseif i == pillIn then
 			local d = i.Position - pillStart
@@ -624,7 +640,7 @@ do
 	end)
 end
 
--- Button Actions
+-- Manual Button Actions
 btnPullIn.MouseButton1Click:Connect(function()
 	if selPart then
 		selDist = math.max(2, selDist - pullStep)
@@ -647,9 +663,13 @@ local function rotManual(dx, dy, dz)
 		selOri.CFrame = selTargetRot
 	end
 end
-btnRotX.MouseButton1Click:Connect(function() rotManual(rotStep, 0, 0) end)
-btnRotY.MouseButton1Click:Connect(function() rotManual(0, rotStep, 0) end)
-btnRotZ.MouseButton1Click:Connect(function() rotManual(0, 0, rotStep) end)
+btnRotXp.MouseButton1Click:Connect(function() rotManual(rotStepX, 0, 0) end)
+btnRotXm.MouseButton1Click:Connect(function() rotManual(-rotStepX, 0, 0) end)
+btnRotYp.MouseButton1Click:Connect(function() rotManual(0, rotStepY, 0) end)
+btnRotYm.MouseButton1Click:Connect(function() rotManual(0, -rotStepY, 0) end)
+btnRotZp.MouseButton1Click:Connect(function() rotManual(0, 0, rotStepZ) end)
+btnRotZm.MouseButton1Click:Connect(function() rotManual(0, 0, -rotStepZ) end)
+
 btnResetRot.MouseButton1Click:Connect(function()
 	selTargetRot = CFrame.new()
 	if selPart and selOri then selOri.CFrame = selTargetRot end
@@ -659,10 +679,6 @@ btnFling.MouseButton1Click:Connect(function()
 	flingOn = not flingOn
 	btnFling.Text = flingOn and "Fling: ON" or "Fling: OFF"
 	btnFling.BackgroundColor3 = flingOn and Color3.fromRGB(220, 38, 38) or Color3.fromRGB(52, 58, 72)
-end)
-
-btnClaim.MouseButton1Click:Connect(function()
-	if selPart then claimOwnership(selPart) end
 end)
 
 -- Orbit & Trail Buttons
@@ -738,6 +754,19 @@ btnBuildClear.MouseButton1Click:Connect(function()
 	syncBuilderButtons()
 end)
 
+btnBuildSnap.MouseButton1Click:Connect(function()
+	buildSnap = (buildSnap == 0 and 1) or (buildSnap == 1 and 2) or (buildSnap == 2 and 4) or 0
+	syncBuilderButtons()
+end)
+
+btnBuildReset.MouseButton1Click:Connect(function()
+	if buildSubmitted then
+		buildAnchorCF = CFrame.new(buildAnchorCF.Position)
+	elseif activePiece then
+		activePiece.targetRot = CFrame.new()
+	end
+end)
+
 btnBuildNoclip.MouseButton1Click:Connect(function()
 	buildNoclip = not buildNoclip
 	for _, e in ipairs(buildList) do
@@ -754,7 +783,7 @@ btnBuildPull.MouseButton1Click:Connect(function()
 	elseif activePiece then
 		buildDist = math.max(2, buildDist - pullStep)
 		local dir = activePiece.targetPos - Camera.CFrame.Position
-		if dir.Magnitude > 0.01 then activePiece.targetPos = Camera.CFrame.Position + dir.Unit * buildDist end
+		if dir.Magnitude > 0.01 then activePiece.targetPos = snapVec(Camera.CFrame.Position + dir.Unit * buildDist, buildSnap) end
 	end
 end)
 
@@ -764,7 +793,7 @@ btnBuildPush.MouseButton1Click:Connect(function()
 	elseif activePiece then
 		buildDist = math.min(500, buildDist + pullStep)
 		local dir = activePiece.targetPos - Camera.CFrame.Position
-		if dir.Magnitude > 0.01 then activePiece.targetPos = Camera.CFrame.Position + dir.Unit * buildDist end
+		if dir.Magnitude > 0.01 then activePiece.targetPos = snapVec(Camera.CFrame.Position + dir.Unit * buildDist, buildSnap) end
 	end
 end)
 
@@ -776,20 +805,20 @@ local function rotBuilder(dx, dy, dz)
 		activePiece.targetRot = activePiece.targetRot * d
 	end
 end
-btnBuildX.MouseButton1Click:Connect(function() rotBuilder(rotStep, 0, 0) end)
-btnBuildY.MouseButton1Click:Connect(function() rotBuilder(0, rotStep, 0) end)
-btnBuildZ.MouseButton1Click:Connect(function() rotBuilder(0, 0, rotStep) end)
+btnBuildXp.MouseButton1Click:Connect(function() rotBuilder(rotStepX, 0, 0) end)
+btnBuildXm.MouseButton1Click:Connect(function() rotBuilder(-rotStepX, 0, 0) end)
+btnBuildYp.MouseButton1Click:Connect(function() rotBuilder(0, rotStepY, 0) end)
+btnBuildYm.MouseButton1Click:Connect(function() rotBuilder(0, -rotStepY, 0) end)
+btnBuildZp.MouseButton1Click:Connect(function() rotBuilder(0, 0, rotStepZ) end)
+btnBuildZm.MouseButton1Click:Connect(function() rotBuilder(0, 0, -rotStepZ) end)
 
 -- Selection Functions
 local function selectManual(part, hitPos)
 	clearManual()
 	selPart = part
-	selWasOwned = isOwned(part)
 	selDist = (hitPos - Camera.CFrame.Position).Magnitude
 	selTargetPos = part.Position
 	selTargetRot = part.CFrame.Rotation
-
-	if autoClaim and not selWasOwned then claimOwnership(part) end
 
 	selHighlight = Instance.new("Highlight")
 	selHighlight.Adornee = part
@@ -799,7 +828,7 @@ local function selectManual(part, hitPos)
 
 	part.AssemblyLinearVelocity = Vector3.new(0, 0.1, 0)
 	selAtt, selPos, selOri = makePhysics(part, true)
-	selNoCol = noCollideSelf(part)
+	selNoCols = buildNoCols(part)
 
 	selSpin = Instance.new("AngularVelocity")
 	selSpin.Attachment0 = selAtt
@@ -810,9 +839,17 @@ local function selectManual(part, hitPos)
 end
 
 local function selectBuilderPiece(part, hitPos)
-	if buildMap[part] then return end
-	local owned = isOwned(part)
-	if autoClaim and not owned then claimOwnership(part) end
+	if buildMap[part] then
+		-- Re-select an already locked gold piece for editing
+		if activePiece and activePiece.hl then
+			activePiece.hl.FillColor = Color3.fromRGB(251, 191, 36)
+		end
+		activePiece = buildMap[part]
+		if activePiece.hl then activePiece.hl.FillColor = ACCENTS.Manual end
+		buildDist = (hitPos - Camera.CFrame.Position).Magnitude
+		syncBuilderButtons()
+		return
+	end
 
 	local origCol = part.CanCollide
 	if buildNoclip then part.CanCollide = false end
@@ -828,9 +865,9 @@ local function selectBuilderPiece(part, hitPos)
 	local att, pos, ori = makePhysics(part, true)
 	local entry = {
 		part = part, hl = hl, att = att, pos = pos, ori = ori,
-		noCol = noCollideSelf(part),
-		targetPos = part.Position, targetRot = part.CFrame.Rotation,
-		origCollide = origCol, wasOwned = owned, relCF = CFrame.new()
+		noCols = buildNoCols(part),
+		targetPos = snapVec(part.Position, buildSnap), targetRot = part.CFrame.Rotation,
+		origCollide = origCol, relCF = CFrame.new()
 	}
 	buildMap[part] = entry
 	table.insert(buildList, entry)
@@ -880,17 +917,24 @@ MainTab:CreateInput({
 })
 
 MainTab:CreateToggle({
-	Name = "Auto Claim Ownership (TP Grab)",
-	CurrentValue = false,
-	Flag = "TKAutoClaim",
-	Callback = function(v) autoClaim = v end
-})
-
-MainTab:CreateToggle({
-	Name = "Auto Reclaim on Hit",
+	Name = "Pass Through Players (Anti-Drop)",
 	CurrentValue = true,
-	Flag = "TKAutoReclaim",
-	Callback = function(v) autoReclaim = v end
+	Flag = "TKPassPlayers",
+	Callback = function(v)
+		passThroughPlayers = v
+		if selPart then
+			clearNoCols(selNoCols)
+			selNoCols = buildNoCols(selPart)
+		end
+		for p, d in pairs(managed) do
+			clearNoCols(d.noCols)
+			if p and p.Parent then d.noCols = buildNoCols(p) end
+		end
+		for _, e in ipairs(buildList) do
+			clearNoCols(e.noCols)
+			if e.part and e.part.Parent then e.noCols = buildNoCols(e.part) end
+		end
+	end
 })
 
 MainTab:CreateToggle({
@@ -905,18 +949,40 @@ MainTab:CreateToggle({
 	end
 })
 
+MainTab:CreateButton({
+	Name = "Reopen Mode Controls",
+	Callback = function()
+		hudClosed = false
+		syncHUD()
+	end
+})
+
 TuningTab:CreateInput({
-	Name = "Pull In / Out Step",
+	Name = "Pull In / Out Step (Studs)",
 	PlaceholderText = "3",
 	RemoveTextAfterFocusLost = false,
 	Callback = function(t) local n = tonumber(t) if n and n > 0 then pullStep = n end end
 })
 
 TuningTab:CreateInput({
-	Name = "Rotate Step (Degrees)",
+	Name = "Rotate X Step (Degrees)",
 	PlaceholderText = "15",
 	RemoveTextAfterFocusLost = false,
-	Callback = function(t) local n = tonumber(t) if n then rotStep = n end end
+	Callback = function(t) local n = tonumber(t) if n then rotStepX = n end end
+})
+
+TuningTab:CreateInput({
+	Name = "Rotate Y Step (Degrees)",
+	PlaceholderText = "15",
+	RemoveTextAfterFocusLost = false,
+	Callback = function(t) local n = tonumber(t) if n then rotStepY = n end end
+})
+
+TuningTab:CreateInput({
+	Name = "Rotate Z Step (Degrees)",
+	PlaceholderText = "15",
+	RemoveTextAfterFocusLost = false,
+	Callback = function(t) local n = tonumber(t) if n then rotStepZ = n end end
 })
 
 TuningTab:CreateInput({
@@ -989,7 +1055,7 @@ UserInputService.InputBegan:Connect(function(input, gp)
 					dragScreenPos = pos2D
 				else
 					local hit = raycastAt(pos2D)
-					if hit and hit.Instance and isUnanchoredObject(hit.Instance) and not buildMap[hit.Instance] then
+					if hit and hit.Instance and isUnanchoredObject(hit.Instance) then
 						selectBuilderPiece(hit.Instance, hit.Position)
 					end
 				end
@@ -1022,9 +1088,6 @@ RunService.Heartbeat:Connect(function(dt)
 		if not selPart.Parent or selPart.Anchored then clearManual() return end
 
 		local owned = isOwned(selPart)
-		if owned then selWasOwned = true
-		elseif (autoClaim or (autoReclaim and selWasOwned)) and not isClaiming then claimOwnership(selPart) end
-
 		if selOri then selOri.Enabled = not flingOn selOri.CFrame = selTargetRot end
 		if selSpin then selSpin.Enabled = flingOn selSpin.AngularVelocity = Vector3.new(flingSpeed, flingSpeed, flingSpeed) end
 		if selHighlight then
@@ -1049,12 +1112,15 @@ RunService.Heartbeat:Connect(function(dt)
 			selBeam.Color = ColorSequence.new(selHighlight.FillColor)
 		end
 
-		manualStatus.Text = owned and ("Dist: " .. string.format("%.1f", selDist)) or "Reclaiming ownership..."
+		manualStatus.Text = owned and ("Dist: " .. string.format("%.1f", selDist)) or "Walk closer for ownership"
 		if dragScreenPos then
 			local ray = Camera:ScreenPointToRay(dragScreenPos.X, dragScreenPos.Y)
 			selTargetPos = ray.Origin + ray.Direction * selDist
 		end
 		if selPos then selPos.Position = selTargetPos end
+		if selPart.AssemblyLinearVelocity.Magnitude < 0.05 then
+			selPart.AssemblyLinearVelocity = Vector3.new(0, 0.05, 0)
+		end
 
 	elseif mode == "Orbit" or mode == "Trail" then
 		local char = LocalPlayer.Character
@@ -1074,7 +1140,7 @@ RunService.Heartbeat:Connect(function(dt)
 					if followNoclip then part.CanCollide = false end
 					part.AssemblyLinearVelocity = Vector3.new(0, 0.1, 0)
 					local att, pos = makePhysics(part, false)
-					managed[part] = { att = att, align = pos, noCol = noCollideSelf(part), origCollide = origCol, wasOwned = isOwned(part) }
+					managed[part] = { att = att, align = pos, noCols = buildNoCols(part), origCollide = origCol }
 					table.insert(orderList, part)
 				end
 			end
@@ -1086,17 +1152,17 @@ RunService.Heartbeat:Connect(function(dt)
 			if not p or not p.Parent or p.Anchored or not d then
 				if d then
 					if d.align then d.align:Destroy() end
-					if d.noCol then d.noCol:Destroy() end
+					clearNoCols(d.noCols)
 					if d.att then d.att:Destroy() end
 					if p and p.Parent then p.CanCollide = d.origCollide end
 				end
 				managed[p] = nil
 				table.remove(orderList, i)
 			else
-				local owned = isOwned(p)
-				if owned then d.wasOwned = true
-				elseif (autoClaim or (autoReclaim and d.wasOwned)) and not isClaiming then claimOwnership(p) end
 				if followNoclip then p.CanCollide = false end
+				if p.AssemblyLinearVelocity.Magnitude < 0.05 then
+					p.AssemblyLinearVelocity = Vector3.new(0, 0.05, 0)
+				end
 			end
 		end
 
@@ -1134,10 +1200,6 @@ RunService.Heartbeat:Connect(function(dt)
 			local e = buildList[i]
 			if not e.part or not e.part.Parent or e.part.Anchored then
 				removeBuildPiece(e.part)
-			else
-				local owned = isOwned(e.part)
-				if owned then e.wasOwned = true
-				elseif (autoClaim or (autoReclaim and e.wasOwned)) and not isClaiming then claimOwnership(e.part) end
 			end
 		end
 
@@ -1146,7 +1208,7 @@ RunService.Heartbeat:Connect(function(dt)
 		elseif activePiece then
 			builderStatus.Text = "Drag piece, then tap Lock & Next"
 		else
-			builderStatus.Text = "Tap a part to place | " .. #buildList .. " locked"
+			builderStatus.Text = "Tap part to place/edit | " .. #buildList .. " locked"
 		end
 
 		if #buildList == 0 then return end
@@ -1154,7 +1216,7 @@ RunService.Heartbeat:Connect(function(dt)
 		if not buildSubmitted then
 			if activePiece and dragScreenPos then
 				local ray = Camera:ScreenPointToRay(dragScreenPos.X, dragScreenPos.Y)
-				activePiece.targetPos = ray.Origin + ray.Direction * buildDist
+				activePiece.targetPos = snapVec(ray.Origin + ray.Direction * buildDist, buildSnap)
 			end
 			for _, e in ipairs(buildList) do
 				e.pos.Position = e.targetPos
@@ -1170,7 +1232,7 @@ RunService.Heartbeat:Connect(function(dt)
 				buildAnchorCF = CFrame.new(hrp.Position + Vector3.new(math.cos(orbitAngle) * orbitDist, 2, math.sin(orbitAngle) * orbitDist)) * buildAnchorCF.Rotation
 			elseif dragScreenPos then
 				local ray = Camera:ScreenPointToRay(dragScreenPos.X, dragScreenPos.Y)
-				buildAnchorCF = CFrame.new(ray.Origin + ray.Direction * buildStructureDist) * buildAnchorCF.Rotation
+				buildAnchorCF = CFrame.new(snapVec(ray.Origin + ray.Direction * buildStructureDist, buildSnap)) * buildAnchorCF.Rotation
 			end
 			for _, e in ipairs(buildList) do
 				local cf = buildAnchorCF * e.relCF
